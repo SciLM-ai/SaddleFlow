@@ -22,7 +22,7 @@ from fairchem.core.models.uma.nn.mole import (
     MOLEGlobals,
     norm_str_to_fn,
 )
-from fairchem.core.models.uma.nn.so2_layers import SO2_Convolution
+from saddleflow.models.uma_o3.nn.so2_layers import SO2_Convolution
 
 fairchem_cpp_found = False
 with suppress(ModuleNotFoundError):

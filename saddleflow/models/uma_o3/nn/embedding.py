@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Literal
 import torch
 import torch.nn as nn
 
-from .radial import RadialMLP
+from fairchem.core.models.uma.nn.radial import RadialMLP
 
 if TYPE_CHECKING:
-    from .execution_backends import ExecutionBackend
+    from fairchem.core.models.uma.nn.execution_backends import ExecutionBackend
 
 
 class EdgeDegreeEmbedding(torch.nn.Module):

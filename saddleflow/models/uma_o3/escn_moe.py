@@ -24,12 +24,12 @@ from matplotlib import pyplot as plt
 from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import conditional_grad
 from fairchem.core.models.base import HeadInterface
-from fairchem.core.models.uma.escn_md import eSCNMDBackbone, resolve_dataset_mapping
+from saddleflow.models.uma_o3.escn_md import eSCNMDBackbone, resolve_dataset_mapping
 from fairchem.core.models.uma.nn.mole import (
     MOLE,
     MOLEGlobals,
 )
-from fairchem.core.models.uma.nn.mole_utils import (
+from saddleflow.models.uma_o3.nn.mole_utils import (
     MOLEInterface,
     convert_model_to_MOLE_model,
     model_search_and_replace,
@@ -52,7 +52,7 @@ warnings.filterwarnings(
 )
 
 
-@registry.register_model("escnmd_moe_backbone")
+@registry.register_model("uma_o3_escnmd_moe_backbone")
 class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
     def __init__(
         self,

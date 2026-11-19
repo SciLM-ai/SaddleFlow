@@ -19,16 +19,16 @@ from torch.profiler import record_function
 from typing_extensions import Literal
 
 from fairchem.core.common import gp_utils
-from fairchem.core.models.uma.nn.activation import (
+from saddleflow.models.uma_o3.nn.activation import (
     GateActivation,
     SeparableS2Activation_M,
 )
-from fairchem.core.models.uma.nn.layer_norm import (
+from saddleflow.models.uma_o3.nn.layer_norm import (
     get_normalization_layer,
 )
 from fairchem.core.models.uma.nn.mole import MOLE
-from fairchem.core.models.uma.nn.so2_layers import SO2_Convolution
-from fairchem.core.models.uma.nn.so3_layers import SO3_Linear
+from saddleflow.models.uma_o3.nn.so2_layers import SO2_Convolution
+from saddleflow.models.uma_o3.nn.so3_layers import SO3_Linear
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping, SO3_Grid

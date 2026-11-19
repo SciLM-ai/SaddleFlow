@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 from torch.nn import Linear
 
-from .radial import RadialMLP
+from fairchem.core.models.uma.nn.radial import RadialMLP
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping

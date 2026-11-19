@@ -37,7 +37,7 @@ from fairchem.core.models.uma.common.rotation import (
     init_edge_rot_euler_angles,
 )
 from fairchem.core.models.uma.common.so3 import CoefficientMapping, SO3_Grid
-from fairchem.core.models.uma.nn.embedding import (
+from saddleflow.models.uma_o3.nn.embedding import (
     ChgSpinEmbedding,
     DatasetEmbedding,
     EdgeDegreeEmbedding,
@@ -45,16 +45,16 @@ from fairchem.core.models.uma.nn.embedding import (
 from fairchem.core.models.uma.nn.execution_backends import (
     get_execution_backend,
 )
-from fairchem.core.models.uma.nn.layer_norm import (
+from saddleflow.models.uma_o3.nn.layer_norm import (
     EquivariantLayerNormArray,
     EquivariantLayerNormArraySphericalHarmonics,
     EquivariantRMSNormArraySphericalHarmonics,
     EquivariantRMSNormArraySphericalHarmonicsV2,
     get_normalization_layer,
 )
-from fairchem.core.models.uma.nn.mole_utils import MOLEInterface
+from saddleflow.models.uma_o3.nn.mole_utils import MOLEInterface
 from fairchem.core.models.uma.nn.radial import GaussianSmearing, PolynomialEnvelope
-from fairchem.core.models.uma.nn.so3_layers import SO3_Linear
+from saddleflow.models.uma_o3.nn.so3_layers import SO3_Linear
 from fairchem.core.models.uma.outputs import (
     compute_energy,
     compute_forces,
@@ -69,7 +69,7 @@ from fairchem.core.units.mlip_unit.api.inference import (
 )
 from fairchem.core.units.mlip_unit.mlip_unit import OutputSpec, Task
 
-from .escn_md_block import eSCNMD_Block
+from saddleflow.models.uma_o3.escn_md_block import eSCNMD_Block
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -262,7 +262,7 @@ def resolve_dataset_mapping(
     return dataset_mapping
 
 
-@registry.register_model("escnmd_backbone")
+@registry.register_model("uma_o3_escnmd_backbone")
 class eSCNMDBackbone(nn.Module, MOLEInterface):
     def __init__(
         self,
