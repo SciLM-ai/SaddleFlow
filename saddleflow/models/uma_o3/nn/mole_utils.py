@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/nn/mole_utils.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (ordinary and pseudo channels; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -45,6 +45,17 @@ class MOLEInterface:
         return self
 
 
+def _replace_pseudo_so2_layers(child, replacement_factory, target_device, m0_only=False):
+    """Parity: replace the pseudo counterparts (`fc_m0_p`, `so2_m_conv[..].fc_p`) of the layers that
+    UMA's converters replace, so they are mixtures of experts exactly when their ordinary twins are."""
+    if getattr(child, "pseudo_channels", 0) == 0:
+        return
+    child.fc_m0_p = replacement_factory(child.fc_m0_p).to(target_device)
+    if not m0_only:
+        for so2_module in child.so2_m_conv:
+            so2_module.fc_p = replacement_factory(so2_module.fc_p).to(target_device)
+
+
 def recursive_replace_so2m0_linear(model, replacement_factory):
     for _, child in model.named_children():
         if isinstance(child, torch.nn.Module):
@@ -52,6 +63,9 @@ def recursive_replace_so2m0_linear(model, replacement_factory):
         if isinstance(child, SO2_Convolution):
             target_device = child.fc_m0.weight.device
             child.fc_m0 = replacement_factory(child.fc_m0).to(target_device)
+            _replace_pseudo_so2_layers(
+                child, replacement_factory, target_device, m0_only=True
+            )
 
 
 def recursive_replace_so2_MOLE(model, replacement_factory):
@@ -63,6 +77,7 @@ def recursive_replace_so2_MOLE(model, replacement_factory):
             child.fc_m0 = replacement_factory(child.fc_m0).to(target_device)
             for so2_module in child.so2_m_conv:
                 so2_module.fc = replacement_factory(so2_module.fc).to(target_device)
+            _replace_pseudo_so2_layers(child, replacement_factory, target_device)
 
 
 def recursive_replace_so2_linear(model, replacement_factory):
@@ -74,6 +89,7 @@ def recursive_replace_so2_linear(model, replacement_factory):
             child.fc_m0 = replacement_factory(child.fc_m0).to(target_device)
             for so2_module in child.so2_m_conv:
                 so2_module.fc = replacement_factory(so2_module.fc).to(target_device)
+            _replace_pseudo_so2_layers(child, replacement_factory, target_device)
 
 
 def recursive_replace_all_linear(model, replacement_factory):

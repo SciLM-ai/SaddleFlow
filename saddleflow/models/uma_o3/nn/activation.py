@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/nn/activation.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (ordinary and pseudo channels; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -104,12 +104,23 @@ class ScaledSigmoid(torch.nn.Module):
 class GateActivation(torch.nn.Module):
     # m_prime -> order is l0m0, l1m0, l2m0.. , l1m1 , l2m1, ... , l1m-1, l2m-1,...
     def __init__(
-        self, lmax: int, mmax: int, num_channels: int, m_prime: bool = False
+        self,
+        lmax: int,
+        mmax: int,
+        num_channels: int,
+        m_prime: bool = False,
+        pseudo_channels: int = 0,
     ) -> None:
+        """Parity: with pseudo_channels > 0 the input is [ordinary (num_channels) | pseudo (pseudo_channels)]
+        along channels and `gating_scalars` holds lmax * (num_channels + pseudo_channels) gates, so every
+        ordinary and pseudo channel gets its own gate at each l >= 1. The gates come from ordinary
+        (invariant) scalars, so multiplying either kind by them is allowed. At l = 0 ordinary channels take
+        SiLU and pseudo channels the odd activation x * sigmoid(|x|), which keeps their sign flip."""
         super().__init__()
         self.lmax = lmax
         self.mmax = mmax
         self.num_channels = num_channels
+        self.pseudo_channels = pseudo_channels
 
         # compute `expand_index` based on `lmax` and `mmax`
         num_components = 0
@@ -152,7 +163,7 @@ class GateActivation(torch.nn.Module):
         `input_tensors`: shape  [N, (lmax + 1) ** 2, num_channels]
         """
         gating_scalars = self.gate_act(gating_scalars).view(
-            gating_scalars.shape[0], self.lmax, self.num_channels
+            gating_scalars.shape[0], self.lmax, self.num_channels + self.pseudo_channels
         )
 
         gating_scalars = torch.index_select(
@@ -162,7 +173,16 @@ class GateActivation(torch.nn.Module):
             (1, input_tensors.shape[1] - 1), 1
         )
 
-        input_tensors_scalars = self.scalar_act(input_tensors_scalars)
+        if self.pseudo_channels > 0:
+            scalars_o, scalars_p = input_tensors_scalars.split(
+                (self.num_channels, self.pseudo_channels), dim=2
+            )
+            input_tensors_scalars = torch.cat(
+                (self.scalar_act(scalars_o), scalars_p * torch.sigmoid(scalars_p.abs())),
+                dim=2,
+            )
+        else:
+            input_tensors_scalars = self.scalar_act(input_tensors_scalars)
         input_tensors_vectors = input_tensors_vectors * gating_scalars
 
         return torch.cat((input_tensors_scalars, input_tensors_vectors), dim=1)

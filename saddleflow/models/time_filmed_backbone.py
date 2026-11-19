@@ -61,7 +61,11 @@ class ForceFiLM(nn.Module):
         irreps = torch.zeros(N, num_sph, 1, device=x.device, dtype=x.dtype)
         irreps[:, 0, 0] = torch.linalg.norm(force, dim=-1)
         irreps[:, 1:4, 0] = force
-        return x + self.proj(irreps)
+        delta = self.proj(irreps)
+        if x.shape[2] > self.channels:
+            # uma_o3 backbone: the force is an ordinary vector, so it goes into the ordinary channels only
+            delta = torch.nn.functional.pad(delta, (0, x.shape[2] - self.channels))
+        return x + delta
 
 
 class TimeFiLMBackbone(nn.Module):
@@ -113,6 +117,7 @@ class TimeFiLMBackbone(nn.Module):
                 channels=backbone.sphere_channels,
                 time_embed_dim=time_embed_dim,
                 time_mlp_hidden=time_mlp_hidden,
+                pseudo_channels=getattr(backbone, "pseudo_channels", 0),
             )
             for _ in self.inject_block_indices
         ])
@@ -192,7 +197,8 @@ class TimeFiLMBackbone(nn.Module):
                 x_filmed = force_film(x_filmed, self._force)
             if flag_film is not None and self._flag is not None:
                 add = torch.zeros_like(x_filmed)
-                add[:, 0, :] = flag_film(self._flag.to(x_filmed.dtype).unsqueeze(-1))
+                # ordinary channels only (a uma_o3 backbone appends pseudo channels after them)
+                add[:, 0, : flag_film.out_features] = flag_film(self._flag.to(x_filmed.dtype).unsqueeze(-1))
                 x_filmed = x_filmed + add
             return (x_filmed,) + args[1:], kwargs
         return hook
@@ -291,6 +297,10 @@ class MultiLayerCapture:
             # eSCNMD_Block.forward returns a plain tensor (verified). Store the
             # autograd-connected reference; do not detach — the trainable
             # backbone needs gradients to flow back through these for v7-5.
+            # uma_o3 backbone: keep the ordinary channels only, so a head never reads pseudo features
+            # linearly (that would break mirror equivariance)
+            if getattr(module, "pseudo_channels", 0) > 0:
+                output = output.narrow(2, 0, module.sphere_channels)
             self._captures[block_idx] = output
         return hook
 

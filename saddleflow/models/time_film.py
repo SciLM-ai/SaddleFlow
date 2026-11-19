@@ -61,9 +61,12 @@ class TimeFiLM(nn.Module):
     Returns the same shape; equivariant under SO(3).
 
     Args:
-        channels: must equal x's `channels` axis.
+        channels: must equal x's `channels` axis (the ordinary channels when pseudo_channels > 0).
         time_embed_dim: sinusoidal-embedding dimension (must be even). Default 64.
         time_mlp_hidden: hidden width of the time MLP. Default 128.
+        pseudo_channels: pseudo (mirror-odd) channels that follow the ordinary ones on x's channel axis
+            (`saddleflow.models.uma_o3`). They get no time bias, only a (1 + scale(t)) gate at every l,
+            including l = 0. Default 0.
     """
 
     def __init__(
@@ -71,14 +74,16 @@ class TimeFiLM(nn.Module):
         channels: int,
         time_embed_dim: int = 64,
         time_mlp_hidden: int = 128,
+        pseudo_channels: int = 0,
     ):
         super().__init__()
         self.channels = channels
+        self.pseudo_channels = pseudo_channels
         self.time_embed_dim = time_embed_dim
         self.mlp = nn.Sequential(
             nn.Linear(time_embed_dim, time_mlp_hidden),
             nn.SiLU(),
-            nn.Linear(time_mlp_hidden, 2 * channels),
+            nn.Linear(time_mlp_hidden, 2 * channels + pseudo_channels),
         )
         # Zero-init the last layer so at init: bias=0, gate=1+0=1 ⇒ identity.
         nn.init.zeros_(self.mlp[-1].weight)
@@ -94,7 +99,9 @@ class TimeFiLM(nn.Module):
         if t.dtype != torch.float32 and t.dtype != torch.float64:
             t = t.to(x.dtype)
         emb = sinusoidal_time_embedding(t, self.time_embed_dim).to(x.dtype)
-        params = self.mlp(emb)                                # (B, 2·C)
+        params = self.mlp(emb)                                # (B, 2·C [+ C_p])
+        if self.pseudo_channels > 0:
+            return self._forward_parity(x, params, batch_idx)
         bias, scale = params.chunk(2, dim=-1)                 # each (B, C)
         gate = 1.0 + scale                                    # (B, C)
 
@@ -116,3 +123,25 @@ class TimeFiLM(nn.Module):
         out_l0 = (x[:, 0, :] + bias_per_atom).unsqueeze(1)    # (N, 1, C)
         out_lge1 = x[:, 1:, :] * gate_per_atom.unsqueeze(1)   # (N, num_sph-1, C)
         return torch.cat([out_l0, out_lge1], dim=1)
+
+    def _forward_parity(self, x, params, batch_idx):
+        """x: (N, num_sph, C + C_p), ordinary channels first. Ordinary channels as in `forward`;
+        pseudo channels are only multiplied by (1 + scale_p(t)) at every l, since adding a constant
+        would break their sign flip under mirrors."""
+        bias, scale, scale_p = params.split(
+            (self.channels, self.channels, self.pseudo_channels), dim=-1
+        )
+        if batch_idx is not None:
+            bias, scale, scale_p = bias[batch_idx], scale[batch_idx], scale_p[batch_idx]
+        else:
+            assert params.shape[0] == 1, (
+                "When batch_idx is None, t must be a single scalar (got batch size "
+                f"{params.shape[0]})"
+            )
+            n = x.shape[0]
+            bias, scale, scale_p = bias.expand(n, -1), scale.expand(n, -1), scale_p.expand(n, -1)
+        x_o, x_p = x.split((self.channels, self.pseudo_channels), dim=2)
+        out_l0 = (x_o[:, 0, :] + bias).unsqueeze(1)
+        out_lge1 = x_o[:, 1:, :] * (1.0 + scale).unsqueeze(1)
+        out_p = x_p * (1.0 + scale_p).unsqueeze(1)
+        return torch.cat([torch.cat([out_l0, out_lge1], dim=1), out_p], dim=2)

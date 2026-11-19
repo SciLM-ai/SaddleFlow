@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/escn_md_block.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (ordinary and pseudo channels; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -57,11 +57,20 @@ class Edgewise(torch.nn.Module):
         activation_checkpoint_chunk_size: int | None,
         backend: ExecutionBackend,
         act_type: Literal["gate", "s2"] = "gate",
+        pseudo_channels: int = 0,
+        pseudo_hidden_channels: int = 0,
     ):
         super().__init__()
 
         self.sphere_channels = sphere_channels
         self.hidden_channels = hidden_channels
+        # Parity: node features are [ordinary (sphere_channels) | pseudo (pseudo_channels)] along channels,
+        # and the hidden edge features are [ordinary (hidden_channels) | pseudo (pseudo_hidden_channels)].
+        self.pseudo_channels = pseudo_channels
+        self.pseudo_hidden_channels = pseudo_hidden_channels
+        assert (pseudo_channels > 0) == (pseudo_hidden_channels > 0)
+        if pseudo_channels > 0 and act_type != "gate":
+            raise ValueError(f"pseudo channels are implemented for act_type='gate' only, not {act_type}")
         self.lmax = lmax
         self.mmax = mmax
         self.activation_checkpoint_chunk_size = activation_checkpoint_chunk_size
@@ -77,8 +86,11 @@ class Edgewise(torch.nn.Module):
                 mmax=self.mmax,
                 num_channels=self.hidden_channels,
                 m_prime=True,
+                pseudo_channels=self.pseudo_hidden_channels,
             )
-            extra_m0_output_channels = self.lmax * self.hidden_channels
+            extra_m0_output_channels = self.lmax * (
+                self.hidden_channels + self.pseudo_hidden_channels
+            )
         elif self.act_type == "s2":
             # NOTE: this is the only place where the SO3 grid of the edges (lmax/mmax) is used
             self.act = SeparableS2Activation_M(
@@ -100,6 +112,8 @@ class Edgewise(torch.nn.Module):
             internal_weights=False,
             edge_channels_list=copy.deepcopy(edge_channels_list),
             extra_m0_output_channels=extra_m0_output_channels,
+            pseudo_channels=2 * self.pseudo_channels,
+            m_output_pseudo_channels=self.pseudo_hidden_channels,
         )
         self.so2_conv_2 = SO2_Convolution(
             self.hidden_channels,
@@ -110,7 +124,20 @@ class Edgewise(torch.nn.Module):
             internal_weights=True,
             edge_channels_list=None,
             extra_m0_output_channels=None,
+            pseudo_channels=self.pseudo_hidden_channels,
+            m_output_pseudo_channels=self.pseudo_channels,
         )
+
+        if self.pseudo_channels > 0:
+            # The gathered edge message is [O_src, P_src, O_dst, P_dst] along channels; so2_conv_1 expects
+            # [O_src, O_dst | P_src, P_dst], with the ordinary part laid out as in the stock model.
+            c, cp = self.sphere_channels, self.pseudo_channels
+            ar = torch.arange
+            self.register_buffer(
+                "message_channel_order",
+                torch.cat((ar(c), c + cp + ar(c), c + ar(cp), 2 * c + cp + ar(cp))),
+                persistent=False,
+            )
 
     def forward(
         self,
@@ -193,6 +220,8 @@ class Edgewise(torch.nn.Module):
             x_message = self.backend.node_to_edge_wigner_permute(
                 x_full, edge_index, wigner
             )
+            if self.pseudo_channels > 0:
+                x_message = x_message.index_select(2, self.message_channel_order)
             x_message, x_0_gating = self.so2_conv_1(x_message, x_edge)
             x_message = self.act(x_0_gating, x_message)
             x_message = self.so2_conv_2(x_message)
@@ -217,6 +246,8 @@ class SpectralAtomwise(torch.nn.Module):
         lmax: int,
         mmax: int,
         SO3_grid: SO3_Grid,
+        pseudo_channels: int = 0,
+        pseudo_hidden_channels: int = 0,
     ):
         super().__init__()
         self.sphere_channels = sphere_channels
@@ -224,28 +255,46 @@ class SpectralAtomwise(torch.nn.Module):
         self.lmax = lmax
         self.mmax = mmax
         self.SO3_grid = SO3_grid
+        # Parity: features are [ordinary | pseudo] along channels. The gates are computed from the
+        # ordinary l = 0 channels only and gate every ordinary and pseudo hidden channel; the two
+        # SO3_Linear layers map ordinary to ordinary and pseudo to pseudo.
+        self.pseudo_channels = pseudo_channels
+        self.pseudo_hidden_channels = pseudo_hidden_channels
 
         self.scalar_mlp = nn.Sequential(
             nn.Linear(
                 self.sphere_channels,
-                self.lmax * self.hidden_channels,
+                self.lmax * (self.hidden_channels + self.pseudo_hidden_channels),
                 bias=True,
             ),
             nn.SiLU(),
         )
 
         self.so3_linear_1 = SO3_Linear(
-            self.sphere_channels, self.hidden_channels, lmax=self.lmax
+            self.sphere_channels,
+            self.hidden_channels,
+            lmax=self.lmax,
+            pseudo_in_features=self.pseudo_channels,
+            pseudo_out_features=self.pseudo_hidden_channels,
         )
         self.act = GateActivation(
-            lmax=self.lmax, mmax=self.lmax, num_channels=self.hidden_channels
+            lmax=self.lmax,
+            mmax=self.lmax,
+            num_channels=self.hidden_channels,
+            pseudo_channels=self.pseudo_hidden_channels,
         )
         self.so3_linear_2 = SO3_Linear(
-            self.hidden_channels, self.sphere_channels, lmax=self.lmax
+            self.hidden_channels,
+            self.sphere_channels,
+            lmax=self.lmax,
+            pseudo_in_features=self.pseudo_hidden_channels,
+            pseudo_out_features=self.pseudo_channels,
         )
 
     def forward(self, x):
-        gating_scalars = self.scalar_mlp(x.narrow(1, 0, 1))
+        gating_scalars = self.scalar_mlp(
+            x.narrow(1, 0, 1).narrow(2, 0, self.sphere_channels)
+        )
         x = self.so3_linear_1(x)
         x = self.act(gating_scalars, x)
         x = self.so3_linear_2(x)
@@ -302,15 +351,24 @@ class eSCNMD_Block(torch.nn.Module):
         ff_type: Literal["spectral", "grid"],
         activation_checkpoint_chunk_size: int | None,
         backend: ExecutionBackend,
+        pseudo_channels: int = 0,
+        pseudo_hidden_channels: int = 0,
     ) -> None:
         super().__init__()
         self.sphere_channels = sphere_channels
         self.hidden_channels = hidden_channels
         self.lmax = lmax
         self.mmax = mmax
+        self.pseudo_channels = pseudo_channels
+        self.pseudo_hidden_channels = pseudo_hidden_channels
+        if pseudo_channels > 0 and ff_type != "spectral":
+            raise ValueError(f"pseudo channels are implemented for ff_type='spectral' only, not {ff_type}")
 
         self.norm_1 = get_normalization_layer(
-            norm_type, lmax=self.lmax, num_channels=sphere_channels
+            norm_type,
+            lmax=self.lmax,
+            num_channels=sphere_channels,
+            pseudo_channels=pseudo_channels,
         )
 
         self.edge_wise = Edgewise(
@@ -325,10 +383,15 @@ class eSCNMD_Block(torch.nn.Module):
             act_type=act_type,
             activation_checkpoint_chunk_size=activation_checkpoint_chunk_size,
             backend=backend,
+            pseudo_channels=pseudo_channels,
+            pseudo_hidden_channels=pseudo_hidden_channels,
         )
 
         self.norm_2 = get_normalization_layer(
-            norm_type, lmax=self.lmax, num_channels=sphere_channels
+            norm_type,
+            lmax=self.lmax,
+            num_channels=sphere_channels,
+            pseudo_channels=pseudo_channels,
         )
 
         if ff_type == "spectral":
@@ -338,6 +401,8 @@ class eSCNMD_Block(torch.nn.Module):
                 lmax=lmax,
                 mmax=mmax,
                 SO3_grid=SO3_grid,
+                pseudo_channels=pseudo_channels,
+                pseudo_hidden_channels=pseudo_hidden_channels,
             )
         elif ff_type == "grid":
             self.atom_wise = GridAtomwise(
@@ -363,7 +428,9 @@ class eSCNMD_Block(torch.nn.Module):
         x = self.norm_1(x)
 
         if sys_node_embedding is not None:
-            x[:, 0, :] = x[:, 0, :] + sys_node_embedding
+            # ordinary channels only: nothing constant is added to a pseudo feature
+            c = self.sphere_channels
+            x[:, 0, :c] = x[:, 0, :c] + sys_node_embedding
 
         with record_function("edgewise"):
             x = self.edge_wise(

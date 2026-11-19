@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/escn_md.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (ordinary and pseudo channels; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -15,6 +15,7 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+import fairchem.core.models.uma as fairchem_uma
 import torch
 import torch.nn as nn
 from omegaconf import DictConfig, ListConfig
@@ -312,8 +313,24 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         spin_balanced_channels: list[int] | None = None,
         edge_chunk_size: int = 1,
         execution_mode: str = "general",
+        # parity (O(3)) extension: number of pseudo node channels and pseudo hidden edge channels
+        pseudo_channels: int = 0,
+        pseudo_hidden_channels: int | None = None,
     ) -> None:
         super().__init__()
+        # Parity: with pseudo_channels > 0 every block carries pseudo features after the ordinary ones
+        # along channels, [ordinary (sphere_channels) | pseudo (pseudo_channels)]. They start at zero
+        # before block 1 (no embedding writes them) and are filled by the quarter-turn W2 of the edge
+        # messages. `node_embedding` in the output holds the ordinary channels only;
+        # `node_embedding_pseudo` holds the pseudo ones.
+        self.pseudo_channels = pseudo_channels
+        if pseudo_hidden_channels is None:
+            pseudo_hidden_channels = hidden_channels if pseudo_channels > 0 else 0
+        self.pseudo_hidden_channels = pseudo_hidden_channels
+        if (pseudo_channels > 0) != (pseudo_hidden_channels > 0):
+            raise ValueError("pseudo_channels and pseudo_hidden_channels must both be zero or both positive")
+        if pseudo_channels > 0 and execution_mode != "general":
+            raise ValueError(f"pseudo channels need execution_mode='general', not {execution_mode}")
         self.max_num_elements = max_num_elements
         self.lmax = lmax
         self.mmax = mmax
@@ -348,6 +365,8 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         self.spin_channel_start, self.spin_channel_end = validate_contiguous_channels(
             spin_channels, "spin_balanced_channels"
         )
+        if max(self.charge_channel_end, self.spin_channel_end) > sphere_channels:
+            raise ValueError("charge/spin balanced channels must be ordinary channels")
 
         # NOTE: graph construction related, to remove, except for cutoff
         self.otf_graph = otf_graph
@@ -378,7 +397,8 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 self.dataset_list, dataset_mapping, "dataset_list"
             )
         # rotation utils
-        Jd_list = torch.load(os.path.join(os.path.dirname(__file__), "Jd.pt"))
+        # Jd.pt is not vendored: read it from the installed fairchem UMA package
+        Jd_list = torch.load(os.path.join(os.path.dirname(fairchem_uma.__file__), "Jd.pt"))
         for l in range(self.lmax + 1):
             self.register_buffer(f"Jd_{l}", Jd_list[l])
 
@@ -495,6 +515,8 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 self.ff_type,
                 activation_checkpoint_chunk_size=activation_checkpoint_chunk_size,
                 backend=self.backend,
+                pseudo_channels=self.pseudo_channels,
+                pseudo_hidden_channels=self.pseudo_hidden_channels,
             )
             self.blocks.append(block)
 
@@ -502,6 +524,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             self.norm_type,
             lmax=self.lmax,
             num_channels=self.sphere_channels,
+            pseudo_channels=self.pseudo_channels,
         )
 
         coefficient_index = self.SO3_grid["lmax_lmax"].mapping.coefficient_idx(
@@ -782,6 +805,18 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         with record_function("layer_radial_emb"):
             x_edge_per_layer = self.backend.get_layer_radial_emb(x_edge, self)
 
+        # parity: append the pseudo channels, which start at zero
+        if self.pseudo_channels > 0:
+            x_message = torch.cat(
+                (
+                    x_message,
+                    x_message.new_zeros(
+                        x_message.shape[0], x_message.shape[1], self.pseudo_channels
+                    ),
+                ),
+                dim=2,
+            )
+
         for i in range(self.num_layers):
             with record_function(f"message passing {i}"):
                 x_message = self.blocks[i](
@@ -811,6 +846,11 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             "node_embedding": x_message,
             "batch": data_dict["batch"],
         }
+        if self.pseudo_channels > 0:
+            out["node_embedding"] = x_message.narrow(2, 0, self.sphere_channels)
+            out["node_embedding_pseudo"] = x_message.narrow(
+                2, self.sphere_channels, self.pseudo_channels
+            )
         return out
 
     @property

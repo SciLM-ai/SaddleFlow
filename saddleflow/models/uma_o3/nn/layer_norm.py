@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/nn/layer_norm.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (ordinary and pseudo channels; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -30,8 +30,15 @@ def get_normalization_layer(
     eps: float = 1e-5,
     affine: bool = True,
     normalization: str = "component",
+    pseudo_channels: int = 0,
 ):
     assert norm_type in ["layer_norm", "layer_norm_sh", "rms_norm_sh"]
+    if pseudo_channels > 0:
+        if norm_type != "rms_norm_sh":
+            raise ValueError(f"pseudo channels are implemented for rms_norm_sh only, not {norm_type}")
+        return EquivariantRMSNormArraySphericalHarmonicsV2(
+            lmax, num_channels, eps, affine, normalization, pseudo_channels=pseudo_channels
+        )
     if norm_type == "layer_norm":
         norm_class = EquivariantLayerNormArray
     elif norm_type == "layer_norm_sh":
@@ -323,11 +330,17 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         normalization: str = "component",
         centering: bool = True,
         std_balance_degrees: bool = True,
+        pseudo_channels: int = 0,
     ):
+        """Parity: with pseudo_channels > 0 the input is [ordinary (num_channels) | pseudo (pseudo_channels)]
+        along channels. The l = 0 centering subtracts each kind's own mean; the RMS statistic is one value
+        per atom over all channels of both kinds; `affine_weight_p` scales the pseudo channels per l; the
+        l = 0 bias is added to ordinary channels only."""
         super().__init__()
 
         self.lmax = lmax
         self.num_channels = num_channels
+        self.pseudo_channels = pseudo_channels
         self.eps = eps
         self.affine = affine
         self.centering = centering
@@ -342,6 +355,10 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
                 self.affine_bias = nn.Parameter(torch.zeros(self.num_channels))
             else:
                 self.register_parameter("affine_bias", None)
+            if self.pseudo_channels > 0:
+                self.affine_weight_p = nn.Parameter(
+                    torch.ones((self.lmax + 1), self.pseudo_channels)
+                )
         else:
             self.register_parameter("affine_weight", None)
             self.register_parameter("affine_bias", None)
@@ -379,7 +396,21 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
 
         feature = node_input
 
-        if self.centering:
+        if self.centering and self.pseudo_channels > 0:
+            feature_l0_o, feature_l0_p = feature.narrow(1, 0, 1).split(
+                (self.num_channels, self.pseudo_channels), dim=2
+            )
+            feature_l0 = torch.cat(
+                (
+                    feature_l0_o - feature_l0_o.mean(dim=2, keepdim=True),
+                    feature_l0_p - feature_l0_p.mean(dim=2, keepdim=True),
+                ),
+                dim=2,
+            )
+            feature = torch.cat(
+                (feature_l0, feature.narrow(1, 1, feature.shape[1] - 1)), dim=1
+            )
+        elif self.centering:
             feature_l0 = feature.narrow(1, 0, 1)
             feature_l0_mean = feature_l0.mean(dim=2, keepdim=True)  # [N, 1, 1]
             feature_l0 = feature_l0 - feature_l0_mean
@@ -404,8 +435,11 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         feature_norm = (feature_norm + self.eps).pow(-0.5)
 
         if self.affine:
-            weight = self.affine_weight.view(
-                1, (self.lmax + 1), self.num_channels
+            affine_weight = self.affine_weight
+            if self.pseudo_channels > 0:
+                affine_weight = torch.cat((affine_weight, self.affine_weight_p), dim=1)
+            weight = affine_weight.view(
+                1, (self.lmax + 1), self.num_channels + self.pseudo_channels
             )  # [1, L_max + 1, C]
             weight = torch.index_select(
                 weight, dim=1, index=self.expand_index
@@ -415,9 +449,9 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         out = feature * feature_norm
 
         if self.affine and self.centering:
-            out[:, 0:1, :] = out.narrow(1, 0, 1) + self.affine_bias.view(
-                1, 1, self.num_channels
-            )
+            out[:, 0:1, : self.num_channels] = out[
+                :, 0:1, : self.num_channels
+            ] + self.affine_bias.view(1, 1, self.num_channels)
 
         return out
 
