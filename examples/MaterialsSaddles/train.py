@@ -187,6 +187,11 @@ def parse_args():
     p.add_argument("--num-epochs", type=int, default=20)
     p.add_argument("--max-steps", type=int, default=0,
                    help="stop after N optimizer steps (0 = full run); for smoke tests/benchmarks")
+    p.add_argument("--bench-output", default=None,
+                   help="benchmark run: write throughput and peak GPU memory (rank 0) to this JSON after --max-steps, "
+                        "and skip the final checkpoint and test pass")
+    p.add_argument("--bench-warmup-steps", type=int, default=0,
+                   help="benchmark run: steps before the timing and peak-memory window opens")
     p.add_argument("--batch-size", type=int, default=4,
                    help="Per-process batch size (i.e. per GPU).")
     p.add_argument("--learning-rate", type=float, default=1e-3,
@@ -432,6 +437,14 @@ def parse_args():
                    help="mover starts: share at the start (u = 0); the rest on the start -> saddle line, u ~ U(0, 1)")
     p.add_argument("--inject-flag", action="store_true",
                    help="flag the mover set through TimeFiLMBackbone's per-atom flag input (needs --early-time-film)")
+    p.add_argument("--parity-even", action="store_true",
+                   help="W2 = 0 in every m > 0 SO(2) layer of the backbone, kept at zero in training: mirror-equivariant "
+                        "by construction (saddleflow.utils.parity)")
+    p.add_argument("--conv-layer-separation", action="store_true",
+                   help="keep every backbone weight but combine each block's two SO(2) convolutions so that every "
+                        "edge message keeps only its mirror-commuting part: mirror-equivariant by construction, no new "
+                        "parameters (saddleflow.models.conv_layer_separation; built by TimeFiLMBackbone, needs "
+                        "--early-time-film). Excludes --parity-even")
     p.add_argument("--align-com", action="store_true",
                    help="systems without fixed atoms: remove the saddle's and partner's rigid drift from the start")
 
@@ -754,18 +767,27 @@ def main():
               f"blocks unfrozen (LR controlled by --uma-lr={args.uma_lr})")
     sc, lmax = raw_backbone.sphere_channels, raw_backbone.lmax
 
+    if args.conv_layer_separation and args.parity_even:
+        raise SystemExit("--conv-layer-separation keeps W2 and --parity-even zeroes it: use one of them")
     if args.early_time_film:
         inject_idx = [int(x) for x in args.early_time_film_blocks.split(",")]
         backbone = TimeFiLMBackbone(
             raw_backbone, inject_block_indices=inject_idx,
             inject_force=args.force_film, inject_flag=args.inject_flag,
+            conv_layer_separation=args.conv_layer_separation,
         ).to(args.device)
+        from saddleflow.models.conv_layer_separation import check_mode
         print(f"[train] backbone wrapped with TimeFiLMBackbone — time-FiLM "
-              f"at blocks {inject_idx}  force_film={args.force_film}")
+              f"at blocks {inject_idx}  force_film={args.force_film}  "
+              f"mode={check_mode(backbone, args.conv_layer_separation)}")
     else:
-        if args.force_film or args.inject_flag:
-            raise SystemExit("--force-film and --inject-flag require --early-time-film")
+        if args.force_film or args.inject_flag or args.conv_layer_separation:
+            raise SystemExit("--force-film, --inject-flag and --conv-layer-separation require --early-time-film")
         backbone = raw_backbone
+
+    if args.parity_even:
+        from saddleflow.utils.parity import enforce_parity_even
+        enforce_parity_even(raw_backbone)
 
     attn = GlobalAttn(sphere_channels=sc, lmax=lmax,
                        num_heads=args.attn_heads, num_layers=args.attn_layers).to(args.device)
@@ -952,6 +974,7 @@ def main():
         output_dir=str(out_dir),
         num_epochs=args.num_epochs, batch_size=args.batch_size,
         max_steps=args.max_steps,
+        bench_output=args.bench_output, bench_warmup_steps=args.bench_warmup_steps,
         num_workers=args.num_workers,
         learning_rate=args.learning_rate, warmup_steps=args.warmup_steps,
         grad_clip_norm=args.grad_clip_norm, ema_decay=args.ema_decay,
@@ -962,6 +985,7 @@ def main():
         val_every_steps=args.val_every_steps,
         init_weights=args.init_weights,
         resume_from=args.resume_from,
+        parity_even=args.parity_even,
         extras={
             "mode": args.mode,
             "delta_endpoint_channels": head_delta_C,
@@ -1021,6 +1045,8 @@ def main():
             "path_noise_sigma": args.path_noise_sigma,
             "path_u_power": args.path_u_power,
             "init_weights": args.init_weights,
+            "parity_even": args.parity_even,
+            "conv_layer_separation": bool(args.conv_layer_separation),
             "limit_triplets": args.limit_triplets,
             "dataset": f"MaterialsSaddles ({','.join(subsets)})",
             "shards_dirs": {s: str(staged[s]) for s in subsets},
