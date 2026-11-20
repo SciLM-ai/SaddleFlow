@@ -69,7 +69,11 @@ class SaddleFlow(nn.Module):
 
     def __init__(self, config: dict):
         super().__init__()
-        from fairchem.core.models.uma.escn_moe import eSCNMDMoeBackbone
+        if config["backbone"].get("pseudo_channels", 0) > 0:
+            # mirror-equivariant backbone with pseudo channels (saddleflow.models.uma_o3)
+            from .models.uma_o3.escn_moe import eSCNMDMoeBackbone
+        else:
+            from fairchem.core.models.uma.escn_moe import eSCNMDMoeBackbone
 
         self.config = config
         raw = eSCNMDMoeBackbone(**{**config["backbone"], **_INFERENCE_OVERRIDES})

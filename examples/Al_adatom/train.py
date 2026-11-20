@@ -13,6 +13,12 @@ starting weights are the released FM2 (Hugging Face SciLM/SaddleFlow, revision f
 
     python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft
     python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_separated --conv-layer-separation
+    python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_pseudo64 --pseudo-channels 64
+
+With --pseudo-channels the backbone is the mirror-equivariant UMA copy with pseudo (mirror-odd) channels
+(saddleflow.models.uma_o3). FM2's weights go into its ordinary channels except the ordinary-to-ordinary quarter-turn
+W2, which that design forbids (saddleflow.models.uma_o3.from_stock); the pseudo weights start random, except the
+ones that write pseudo features into the model, which start at zero, so the start is FM2 without W2.
 """
 
 import argparse
@@ -28,6 +34,7 @@ from saddleflow.flow import FlowMatchingConfig, FlowMatchingLoss
 from saddleflow.models import GlobalAttn, VelocityHead
 from saddleflow.models.conv_layer_separation import check_mode
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone
+from saddleflow.pretrained import _INFERENCE_OVERRIDES
 from saddleflow.utils import TrainingConfig, load_ema_weights, load_uma_backbone, train
 
 
@@ -49,6 +56,13 @@ def parse_args():
     p.add_argument("--conv-layer-separation", action="store_true",
                    help="conv-layer separation (saddleflow.models.conv_layer_separation): every edge message keeps only "
                         "its mirror-commuting part, so the model is mirror-equivariant; same weights, no new parameters")
+    p.add_argument("--pseudo-channels", type=int, default=0,
+                   help="pseudo (mirror-odd) channels of the uma_o3 backbone (saddleflow.models.uma_o3); 0: FM2's own")
+    p.add_argument("--pseudo-hidden-channels", type=int, default=None,
+                   help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
+    p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
+                   help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly FM2 "
+                        "without W2 (the norms' RMS runs over both kinds of channels)")
     p.add_argument("--max-steps", type=int, default=0, help="stop after N optimizer steps (0: the full run)")
     p.add_argument("--bench-output", default=None,
                    help="benchmark run: write step time and peak GPU memory to this JSON after --max-steps; "
@@ -71,7 +85,21 @@ def main():
     steps = args.num_epochs * -(-len(dataset) // args.batch_size)
     print(f"[train] {len(dataset)} records ({len(dataset) // 2} triplets x 2 directions), {steps} steps, init {init}")
 
-    raw = load_uma_backbone(release_cfg["backbone_name"], device=args.device, freeze=True, eval_mode=True)
+    pseudo = args.pseudo_channels > 0
+    if pseudo and args.conv_layer_separation:
+        raise SystemExit("--pseudo-channels and --conv-layer-separation are two ways to the same symmetry; use one")
+    if pseudo:
+        from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
+
+        release_cfg["backbone"] = {**release_cfg["backbone"], "pseudo_channels": args.pseudo_channels,
+                                   "pseudo_hidden_channels": args.pseudo_hidden_channels or args.pseudo_channels}
+        # FM2's backbone settings as training saw them; the weights are loaded below (load_stock_state)
+        raw = O3Backbone(**{**release_cfg["backbone"], **_INFERENCE_OVERRIDES}).to(args.device)
+        for prm in raw.parameters():
+            prm.requires_grad_(False)
+        raw.eval()
+    else:
+        raw = load_uma_backbone(release_cfg["backbone_name"], device=args.device, freeze=True, eval_mode=True)
     for blk in raw.blocks:
         for prm in blk.parameters():
             prm.requires_grad_(True)
@@ -94,13 +122,29 @@ def main():
                            xt_target_correction=True, loss_type="huber", huber_delta=0.05, com_symmetric_loss=True),
         backbone, attn, head,
     )
+    if pseudo:
+        from safetensors.torch import load_file
+
+        from saddleflow.models.uma_o3.from_stock import load_stock_state
+
+        report = load_stock_state(loss_module, load_file(str(init / "model.safetensors")),
+                                  norm_compensation=args.pseudo_norm_compensation)
+        print(f"[train] uma_o3: pseudo {args.pseudo_channels}, pseudo hidden "
+              f"{release_cfg['backbone']['pseudo_hidden_channels']}; from {init}: "
+              + ", ".join(f"{len(v)} {k}" for k, v in report.items()))
+        print(f"[train] new tensors left at their init: {[k for k in report['new'] if 'backbone.backbone.' not in k]} "
+              f"and {sum('backbone.backbone.' in k for k in report['new'])} pseudo tensors of the backbone")
     cfg = TrainingConfig(output_dir=str(out), num_epochs=args.num_epochs, batch_size=args.batch_size,
                          num_workers=args.num_workers, learning_rate=args.learning_rate, warmup_steps=args.warmup_steps,
                          ema_decay=1.0 - 50.0 / steps, seed=args.seed, log_every=args.log_every,
-                         save_every_epochs=args.num_epochs + 1, init_weights=str(init), max_steps=args.max_steps,
+                         save_every_epochs=args.num_epochs + 1, init_weights=None if pseudo else str(init),
+                         max_steps=args.max_steps,
                          bench_output=args.bench_output, bench_warmup_steps=args.bench_warmup_steps,
                          extras={"init": f"{args.init}@{args.revision}", "train_traj": args.train_traj,
-                                 "conv_layer_separation": args.conv_layer_separation})
+                                 "conv_layer_separation": args.conv_layer_separation,
+                                 "pseudo_channels": args.pseudo_channels,
+                                 "pseudo_hidden_channels": args.pseudo_hidden_channels,
+                                 "pseudo_norm_compensation": args.pseudo_norm_compensation})
     train(loss_module, dataset, cfg, param_groups=param_groups)
     if args.bench_output:
         return
@@ -114,7 +158,8 @@ def main():
     # The state dict is the stock one: only this key makes from_pretrained (and sample.py) run the separated model.
     release_cfg["conv_layer_separation"] = bool(args.conv_layer_separation)
     release_cfg["training_run"] = (f"FM2 fine-tuned on {Path(args.train_traj).name} ({args.num_epochs} epochs"
-                                   f"{', conv-layer separation' if args.conv_layer_separation else ''})")
+                                   f"{', conv-layer separation' if args.conv_layer_separation else ''}"
+                                   f"{f', uma_o3 pseudo channels {args.pseudo_channels}' if pseudo else ''})")
     (rel / "config.json").write_text(json.dumps(release_cfg, indent=2) + "\n")
     print(f"[train] wrote {rel}: run it with  python examples/Al_adatom/sample.py --model {rel}")
 

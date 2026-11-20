@@ -163,7 +163,9 @@ def apply_conv_layer_separation(backbone: nn.Module) -> nn.Module:
 def is_separated(module: nn.Module) -> bool:
     """Whether every Edgewise in `module` (a model, a TimeFiLMBackbone or a UMA backbone) has conv-layer separation.
     Refuses a module where only some do."""
-    edge_wises = [m for m in module.modules() if isinstance(m, Edgewise)]
+    from .uma_o3.escn_md_block import Edgewise as O3Edgewise    # a uma_o3 backbone is never separated
+
+    edge_wises = [m for m in module.modules() if isinstance(m, (Edgewise, O3Edgewise))]
     if not edge_wises:
         raise RuntimeError(f"no Edgewise in {type(module).__name__}: is this a UMA model?")
     separated = [type(m) is ConvLayerSeparationEdgewise for m in edge_wises]
