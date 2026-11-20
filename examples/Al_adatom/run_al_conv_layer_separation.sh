@@ -22,8 +22,13 @@
 #     ACCOUNT=<allocation> bash examples/Al_adatom/run_al_conv_layer_separation.sh memcheck-submit
 #     ACCOUNT=<allocation> bash examples/Al_adatom/run_al_conv_layer_separation.sh            # everything
 #
+# Seed repeats (TRAIN_SEED other than 42): both fine-tunes again with that training seed, sampled with the same
+# SAMPLE_SEED; models plain_seed<N> and conv_layer_separation_seed<N>. Training and sampling may use different accounts:
+#     TRAIN_SEED=43 TRAIN_ACCOUNT=<allocation> SAMPLE_ACCOUNT=<allocation> \
+#         bash examples/Al_adatom/run_al_conv_layer_separation.sh seed-submit
+#
 # Where everything goes (DATA=/scratch/gqs7zr/saddleflow):
-#     $DATA/ckpts/al_fm2_ft_<arm>/release                  each fine-tune (checkpoint_final is ~22 GB)
+#     $DATA/ckpts/al_fm2_ft_<arm>[_seed<N>]/release        each fine-tune (checkpoint_final is ~22 GB)
 #     $DATA/results/al_conv_layer_separation/<model>/{movers,ball}/endpoints.traj
 #     $DATA/results/al_conv_layer_separation/compare.txt   score.py on all three
 #     $DATA/results/al_conv_layer_separation/logs/
@@ -34,16 +39,20 @@ EPOCHS=20               # train.py's default (706 records at batch 8: ~1765 step
 BATCH=8                 # train.py's default
 MEMCHECK_STEPS=10
 MEMCHECK_WARMUP=3
-TRAIN_SEED=42           # train.py's default
+TRAIN_SEED=${TRAIN_SEED:-42}    # train.py's default
 N_MOVERS=10             # draws per saddle (README)
 N_BALL=2000             # draws (sample.py's example for ball)
 SAMPLE_SEED=0
 CONSTRAINT=b200
 TRAIN_TIME=04:00:00     # memcheck on b200: 1.10 s/step plain, 1.34 separated; ~49-50 GB peak (1780 steps: ~35-40 min)
 SAMPLE_TIME=04:00:00
+SEED_TRAIN_GPU=rtxpro6000                           # seed repeats: 61 min plain, 75 min separated (soft-mode runs)
+SEED_TRAIN_TIME=01:45:00
+SEED_SAMPLE_GPU="a6000|a40|rtxpro6000|a100_80gb|b200"
+SEED_SAMPLE_TIME=08:00:00
 
 # ---------------------------------------------------------------- where things are
-REPO=/sfs/gpfs/tardis/home/gqs7zr/ai4mat/SaddleFlow
+REPO=${REPO:-/sfs/gpfs/tardis/home/gqs7zr/ai4mat/SaddleFlow}    # a worktree via REPO=<path>, so branch switches in the main checkout cannot reach queued jobs
 PYTHON=/home/gqs7zr/.conda/envs/saddleflow/bin/python
 SCRIPT=$REPO/examples/Al_adatom/run_al_conv_layer_separation.sh
 DATA=/scratch/gqs7zr/saddleflow
@@ -58,7 +67,8 @@ export PYTHONPATH=$REPO PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4 TMPDIR=/tmp
 export HF_HOME=$CACHE/huggingface
 export HF_TOKEN_PATH=$HOME/.cache/huggingface/token
 
-ckpt() { echo "$DATA/ckpts/al_fm2_ft_$1"; }
+SEED_TAG=""; [ "$TRAIN_SEED" = 42 ] || SEED_TAG=_seed$TRAIN_SEED
+ckpt() { echo "$DATA/ckpts/al_fm2_ft_$1$SEED_TAG"; }
 release() { if [ "$1" = fm2 ]; then echo "$FM2"; else echo "$(ckpt "$1")/release"; fi; }
 
 arm_args() {    # arm -> ARGS
@@ -112,9 +122,9 @@ sample_model() {
     local model; model=$(release "$1")
     check_release "$1" "$model"
     "$PYTHON" -u examples/Al_adatom/sample.py --model "$model" --mode movers --n $N_MOVERS --seed $SAMPLE_SEED \
-        --out "$RESULTS/$1/movers"
+        --out "$RESULTS/$1$SEED_TAG/movers"
     "$PYTHON" -u examples/Al_adatom/sample.py --model "$model" --mode ball --n $N_BALL --seed $SAMPLE_SEED \
-        --out "$RESULTS/$1/ball"
+        --out "$RESULTS/$1$SEED_TAG/ball"
 }
 
 compare() {
@@ -180,6 +190,22 @@ submit() {
         --dependency=afterok:$(IFS=:; echo "${samples[*]}") "$SCRIPT" compare)   results: $RESULTS"
 }
 
+seed_submit() {
+    [ "$TRAIN_SEED" != 42 ] || { echo "seed-submit is for TRAIN_SEED other than 42" >&2; exit 1; }
+    : "${TRAIN_ACCOUNT:?}" "${SAMPLE_ACCOUNT:?}"
+    mkdir -p "$RESULTS/logs"
+    LOGS="--output=$RESULTS/logs/%x_%j.out --error=$RESULTS/logs/%x_%j.err"
+    local base="--partition=gpu --nodes=1 --ntasks=1 --no-requeue --parsable $LOGS --gres=gpu:1 --cpus-per-task=8"
+    local tj sj
+    for arm in $ARMS; do
+        tj=$(sbatch --account=$TRAIN_ACCOUNT $base --constraint=$SEED_TRAIN_GPU --mem=96G --time=$SEED_TRAIN_TIME \
+            --job-name=al_train_$arm$SEED_TAG --export=ALL,ARM=$arm,TRAIN_SEED=$TRAIN_SEED "$SCRIPT" train)
+        sj=$(sbatch --account=$SAMPLE_ACCOUNT $base --constraint="$SEED_SAMPLE_GPU" --mem=64G --time=$SEED_SAMPLE_TIME \
+            --job-name=al_sample_$arm$SEED_TAG --dependency=afterok:$tj \
+            --export=ALL,MODEL=$arm,TRAIN_SEED=$TRAIN_SEED "$SCRIPT" sample)
+        echo "$arm seed $TRAIN_SEED: train $tj ($TRAIN_ACCOUNT)   sample $sj ($SAMPLE_ACCOUNT) -> $RESULTS/$arm$SEED_TAG"
+    done
+}
 
 checks_submit() {
     common_args
@@ -201,6 +227,7 @@ case "${1:-submit}" in
     sample)          provenance; : "${MODEL:?}"; sample_model "$MODEL" ;;
     compare)         compare ;;
     checks-submit)   checks_submit ;;
+    seed-submit)     seed_submit ;;
     rescore)         provenance; rescore ;;
     sella)           provenance; sella ;;
 esac
