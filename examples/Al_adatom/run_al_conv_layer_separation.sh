@@ -4,6 +4,8 @@
 #     fm2                    FM2 as released (SciLM/SaddleFlow revision fm2), no fine-tuning
 #     plain                  FM2 fine-tuned with train.py's defaults (FM2's recipe, 20 epochs, batch 8, one GPU)
 #     conv_layer_separation  the same plus --conv-layer-separation (saddleflow/models/conv_layer_separation.py)
+#     pseudo64               the same on the uma_o3 backbone with 64 pseudo channels and 64 pseudo hidden channels
+#                            (--pseudo-channels 64; saddleflow/models/uma_o3); not in ARMS, submit it with ARM=pseudo64
 # Both fine-tunes train on all 353 triplets (no held-out set): the test is recall of those saddles from the minimum.
 #
 # Each model is sampled with sample.py from the minimum, with the same seed, so the same noise draws:
@@ -76,12 +78,16 @@ arm_args() {    # arm -> ARGS
     case "$1" in
         plain) ;;
         conv_layer_separation) ARGS+=(--conv-layer-separation) ;;
+        pseudo64) ARGS+=(--pseudo-channels 64 --pseudo-hidden-channels 64) ;;
         *) echo "unknown arm $1" >&2; exit 1 ;;
     esac
 }
 
 # The state dict is the same for every model, so only the config marks the separated one.
 check_release() {
+    if [ "$1" = pseudo64 ]; then
+        grep -q '"pseudo_channels": 64' "$2/config.json" || { echo "$2/config.json has no 64 pseudo channels" >&2; exit 1; }
+    fi
     local want=false
     [ "$1" = conv_layer_separation ] && want=true
     if [ "$1" = fm2 ]; then want=absent; fi
