@@ -56,6 +56,7 @@ from saddleflow.models.uma_o3.nn.layer_norm import (
 from saddleflow.models.uma_o3.nn.mole_utils import MOLEInterface
 from fairchem.core.models.uma.nn.radial import GaussianSmearing, PolynomialEnvelope
 from saddleflow.models.uma_o3.nn.so3_layers import SO3_Linear
+from saddleflow.models.uma_o3.nn.so2_layers import match_split_init_
 from fairchem.core.models.uma.outputs import (
     compute_energy,
     compute_forces,
@@ -531,6 +532,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             self.lmax, self.mmax
         )
         self.register_buffer("coefficient_index", coefficient_index, persistent=False)
+        match_split_init_(self, mole=False)
 
     def balance_channels(
         self,

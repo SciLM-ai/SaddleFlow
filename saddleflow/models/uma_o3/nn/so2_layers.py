@@ -72,23 +72,38 @@ class SO2_m_Conv(torch.nn.Module):
             )
             self.fc.weight.data.mul_(1 / math.sqrt(2))
         else:
-            # Parity. Write an order-m pair as z = a + i b. `fc` reads ordinary inputs; its output rows
-            # are [W1 (ordinary outputs) | W2 (pseudo outputs)]. `fc_p` reads pseudo inputs; its output
-            # rows are [W1 (pseudo outputs) | W2 (ordinary outputs)]. W1 z keeps the kind and i W2 z
-            # (the quarter-turn) switches it, which is what a mirror through the bond allows.
-            self.out_pseudo_half = self.m_output_pseudo_channels * num_coefficents
+            # Parity. Write an order-m pair as z = a + i b, o for ordinary and p for pseudo. A mirror
+            # through the bond allows W1 z, which keeps the kind, and i W2 z (the quarter-turn), which
+            # switches it:
+            #     o_out = W1_oo o + i W2_po p,      p_out = W1_pp p + i W2_op o.
+            # All four maps are one matmul on xi = [o | i p]:
+            #     [o_out | q] = M xi,   M = [[W1_oo, W2_po], [W2_op, -W1_pp]],   p_out = i q,
+            # with i (a, b) = (-b, a). `fc` holds M (no zero blocks, so no wasted work). Its columns are the
+            # input coefficients with [ordinary | pseudo] channels each, l * (C + Cp) + c, and its rows the
+            # output coefficients with [ordinary | pseudo] channels each, l * (C_out + Cp_out) + c: the
+            # layout of the edge tensor, so neither side is split by kind. `blocks` views M by kind.
+            self.num_coefficients = num_coefficents
             self.fc = Linear(
-                num_channels,
-                self.out_channels_half + self.out_pseudo_half,
+                num_coefficents * (self.sphere_channels + self.pseudo_channels),
+                num_coefficents * (self.m_output_channels + self.m_output_pseudo_channels),
                 bias=False,
             )
             self.fc.weight.data.mul_(1 / math.sqrt(2))
-            self.fc_p = Linear(
-                num_coefficents * self.pseudo_channels,
-                self.out_pseudo_half + self.out_channels_half,
-                bias=False,
-            )
-            self.fc_p.weight.data.mul_(1 / math.sqrt(2))
+
+    def blocks(self, w: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Views of the merged weight `w` ((..., out, in), the weight of `fc` or of one of its experts) by kind:
+        {"W1_oo", "W2_po", "W2_op", "neg_W1_pp"}, each (..., L, C_out or Cp_out, L, C_in or Cp_in). "neg_W1_pp" is
+        -W1_pp as stored."""
+        L = self.num_coefficients
+        c, cp = self.sphere_channels, self.pseudo_channels
+        h, hp = self.m_output_channels, self.m_output_pseudo_channels
+        v = w.view(*w.shape[:-2], L, h + hp, L, c + cp)
+        return {
+            "W1_oo": v[..., :h, :, :c],
+            "W2_po": v[..., :h, :, c:],
+            "W2_op": v[..., h:, :, :c],
+            "neg_W1_pp": v[..., h:, :, c:],
+        }
 
     def forward(self, x_m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x_m = self.fc(x_m)
@@ -102,28 +117,41 @@ class SO2_m_Conv(torch.nn.Module):
             x_m_i.view(x_m.shape[0], -1, self.m_output_channels),
         )
 
-    def forward_parity(
-        self, x_m_o: torch.Tensor, x_m_p: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """x_m_o: (E, 2, L * C_in), x_m_p: (E, 2, L * C_in_p), the (a, b) halves of the ordinary and
-        pseudo inputs. Returns the (real, imaginary) parts of the ordinary and of the pseudo output,
-        each (E, L, C_out) or (E, L, C_out_p), with the sign convention of `forward`:
-        (W1 + i W2)(a + i b) = (W1 a - W2 b) + i (W1 b + W2 a)."""
-        num_edges = x_m_o.shape[0]
-        y_o = self.fc(x_m_o)  # rows a, b; columns [W1 -> ordinary | W2 -> pseudo]
-        y_p = self.fc_p(x_m_p)  # rows a, b; columns [W1 -> pseudo | W2 -> ordinary]
-        w1_oo, w2_op = y_o.split((self.out_channels_half, self.out_pseudo_half), dim=2)
-        w1_pp, w2_po = y_p.split((self.out_pseudo_half, self.out_channels_half), dim=2)
-        o_r = w1_oo[:, 0] - w2_po[:, 1]
-        o_i = w1_oo[:, 1] + w2_po[:, 0]
-        p_r = w1_pp[:, 0] - w2_op[:, 1]
-        p_i = w1_pp[:, 1] + w2_op[:, 0]
-        return (
-            o_r.reshape(num_edges, -1, self.m_output_channels),
-            o_i.reshape(num_edges, -1, self.m_output_channels),
-            p_r.reshape(num_edges, -1, self.m_output_pseudo_channels),
-            p_i.reshape(num_edges, -1, self.m_output_pseudo_channels),
-        )
+    def forward_parity(self, x_m: torch.Tensor) -> torch.Tensor:
+        """x_m: (E, 2, L, C_in + Cp_in), the (a, b) halves of one order with [ordinary | pseudo] channels.
+        Returns (E, 2 L, C_out + Cp_out), the (a, b) halves of the output in the same layout, with the sign
+        convention of `forward`: (W1 + i W2)(a + i b) = (W1 a - W2 b) + i (W1 b + W2 a)."""
+        num_edges = x_m.shape[0]
+        c, h = self.sphere_channels, self.m_output_channels
+        x_p = x_m[..., c:]
+        xi = torch.cat((x_m[..., :c], torch.stack((-x_p[:, 1], x_p[:, 0]), dim=1)), dim=-1)  # [o | i p]
+        y = self.fc(xi.reshape(num_edges, 2, -1)).view(num_edges, 2, self.num_coefficients, -1)
+        q = y[..., h:]
+        y = torch.cat((y[..., :h], torch.stack((-q[:, 1], q[:, 0]), dim=1)), dim=-1)  # [o_out | i q]
+        return y.view(num_edges, 2 * self.num_coefficients, -1)
+
+
+@torch.no_grad()
+def match_split_init_(module: torch.nn.Module, mole: bool) -> None:
+    """Rescale each block of every merged m > 0 `fc` in `module` to the initial scale it had as a layer of its own
+    (before the merged layout): a fresh merged layer is initialised for the fan-in of [ordinary | pseudo], L (C + Cp),
+    while the ordinary-input blocks were initialised for L C and the pseudo-input blocks for L Cp. The init bound goes
+    as 1 / sqrt(fan-in). mole: rescale the mixture-of-experts layers (`weights`) if True, else the plain Linear ones
+    (`weight`); the backbone calls this once for each kind, right after creating the layers of that kind."""
+    seen = set()
+    for mod in module.modules():
+        if not isinstance(mod, SO2_m_Conv) or mod.pseudo_channels == 0:
+            continue
+        w = getattr(mod.fc, "weights" if mole else "weight", None)
+        if w is None or id(w) in seen:
+            continue
+        seen.add(id(w))
+        c, cp = mod.sphere_channels, mod.pseudo_channels
+        b = mod.blocks(w)
+        for kind in ("W1_oo", "W2_op"):
+            b[kind].mul_(math.sqrt((c + cp) / c))
+        for kind in ("W2_po", "neg_W1_pp"):
+            b[kind].mul_(math.sqrt((c + cp) / cp))
 
 
 class SO2_m_Conv_Block(torch.nn.Module):
@@ -508,8 +536,9 @@ class SO2_Convolution(torch.nn.Module):
         """Parity: with pseudo_channels > 0 the input is [ordinary (sphere_channels) | pseudo
         (pseudo_channels)] along channels and the output is [ordinary (m_output_channels) | pseudo
         (m_output_pseudo_channels)]. m = 0 mixes ordinary with ordinary (`fc_m0`, with bias) and pseudo with
-        pseudo (`fc_m0_p`, no bias); m > 0 is described in SO2_m_Conv. The radial function also scales the
-        pseudo inputs. The extra m = 0 outputs (the gates) are computed from the ordinary inputs only."""
+        pseudo (`fc_m0_p`, no bias); m > 0 is one matmul per order on [ordinary | pseudo], described in
+        SO2_m_Conv. The radial function also scales the pseudo inputs. The extra m = 0 outputs (the gates)
+        are computed from the ordinary inputs only."""
         super().__init__()
         self.sphere_channels = sphere_channels
         self.m_output_channels = m_output_channels
@@ -559,10 +588,6 @@ class SO2_Convolution(torch.nn.Module):
                 )
             )
             num_channels_rad = num_channels_rad + self.so2_m_conv[-1].fc.in_features
-            if self.pseudo_channels > 0:
-                num_channels_rad = (
-                    num_channels_rad + self.so2_m_conv[-1].fc_p.in_features
-                )
 
         # Embedding function of distance
         self.rad_func = None
@@ -580,13 +605,12 @@ class SO2_Convolution(torch.nn.Module):
             mod.fc.in_features for mod in self.so2_m_conv
         ]
         if self.pseudo_channels > 0:
-            # radial weights in the order [m0 ordinary, m0 pseudo, m1 ordinary, m1 pseudo, ...]
+            # radial weights in the order [m0 ordinary, m0 pseudo, m1, m2, ...]; each m > 0 block is in the
+            # layout of its `fc` input, l * (C + Cp) + c
             self.edge_split_sizes = [
                 self.fc_m0.in_features,
                 self.fc_m0_p.in_features,
-            ]
-            for mod in self.so2_m_conv:
-                self.edge_split_sizes += [mod.fc.in_features, mod.fc_p.in_features]
+            ] + [mod.fc.in_features for mod in self.so2_m_conv]
 
     def forward(
         self,
@@ -673,22 +697,24 @@ class SO2_Convolution(torch.nn.Module):
             )
         x_0_p = self.fc_m0_p(x_0_p)
 
-        out_o = [x_0_o.view(num_edges, -1, self.m_output_channels)]
-        out_p = [x_0_p.view(num_edges, -1, self.m_output_pseudo_channels)]
+        out = [
+            torch.cat(
+                (
+                    x_0_o.view(num_edges, -1, self.m_output_channels),
+                    x_0_p.view(num_edges, -1, self.m_output_pseudo_channels),
+                ),
+                dim=2,
+            )
+        ]
 
-        # m > 0
+        # m > 0: one matmul per order on [ordinary | pseudo] (SO2_m_Conv.forward_parity)
         for m in range(1, self.mmax + 1):
-            x_m_o, x_m_p = x_by_m[m].split(channel_split, dim=2)
-            x_m_o = x_m_o.reshape(num_edges, 2, -1)
-            x_m_p = x_m_p.reshape(num_edges, 2, -1)
+            x_m = x_by_m[m].view(num_edges, 2, -1, self.sphere_channels + self.pseudo_channels)
             if x_edge is not None:
-                x_m_o = x_m_o * x_edge_by_m[2 * m].unsqueeze(1)
-                x_m_p = x_m_p * x_edge_by_m[2 * m + 1].unsqueeze(1)
-            o_r, o_i, p_r, p_i = self.so2_m_conv[m - 1].forward_parity(x_m_o, x_m_p)
-            out_o.extend((o_r, o_i))
-            out_p.extend((p_r, p_i))
+                x_m = x_m * x_edge_by_m[m + 1].view(num_edges, 1, *x_m.shape[2:])
+            out.append(self.so2_m_conv[m - 1].forward_parity(x_m))
 
-        out = torch.cat((torch.cat(out_o, dim=1), torch.cat(out_p, dim=1)), dim=2)
+        out = torch.cat(out, dim=1)
 
         if self.extra_m0_output_channels is not None:
             return out, x_0_extra

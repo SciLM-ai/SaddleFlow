@@ -101,7 +101,12 @@ class SaddleFlow(nn.Module):
             cfg_file = hf_hub_download(repo_id_or_path, CONFIG_NAME, **kw)
             w_file = hf_hub_download(repo_id_or_path, WEIGHTS_NAME, **kw)
         model = cls(json.loads(Path(cfg_file).read_text()))
-        missing, unexpected = model.load_state_dict(load_file(str(w_file)), strict=False)
+        state = load_file(str(w_file))
+        if any(".fc_p." in k for k in state):
+            # a uma_o3 release saved before the merged layout of its SO(2) convolutions
+            from .models.uma_o3.layout import from_split_layout
+            state = from_split_layout(model, state)
+        missing, unexpected = model.load_state_dict(state, strict=False)
         if unexpected:
             raise RuntimeError(f"unexpected keys in {w_file}: {unexpected[:5]}")
         # The time-FiLM wrapper keeps a `film` alias of its last FiLM; nothing else may be missing.

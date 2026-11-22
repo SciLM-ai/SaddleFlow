@@ -45,15 +45,13 @@ class MOLEInterface:
         return self
 
 
-def _replace_pseudo_so2_layers(child, replacement_factory, target_device, m0_only=False):
-    """Parity: replace the pseudo counterparts (`fc_m0_p`, `so2_m_conv[..].fc_p`) of the layers that
-    UMA's converters replace, so they are mixtures of experts exactly when their ordinary twins are."""
+def _replace_pseudo_so2_layers(child, replacement_factory, target_device):
+    """Parity: replace `fc_m0_p`, the pseudo counterpart of `fc_m0`, so it is a mixture of experts exactly when
+    `fc_m0` is. The m > 0 layers hold ordinary and pseudo weights in one `fc` (SO2_m_Conv), which UMA's
+    converters already replace."""
     if getattr(child, "pseudo_channels", 0) == 0:
         return
     child.fc_m0_p = replacement_factory(child.fc_m0_p).to(target_device)
-    if not m0_only:
-        for so2_module in child.so2_m_conv:
-            so2_module.fc_p = replacement_factory(so2_module.fc_p).to(target_device)
 
 
 def recursive_replace_so2m0_linear(model, replacement_factory):
@@ -63,9 +61,7 @@ def recursive_replace_so2m0_linear(model, replacement_factory):
         if isinstance(child, SO2_Convolution):
             target_device = child.fc_m0.weight.device
             child.fc_m0 = replacement_factory(child.fc_m0).to(target_device)
-            _replace_pseudo_so2_layers(
-                child, replacement_factory, target_device, m0_only=True
-            )
+            _replace_pseudo_so2_layers(child, replacement_factory, target_device)
 
 
 def recursive_replace_so2_MOLE(model, replacement_factory):

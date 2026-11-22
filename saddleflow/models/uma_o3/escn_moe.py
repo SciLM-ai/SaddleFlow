@@ -25,6 +25,7 @@ from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import conditional_grad
 from fairchem.core.models.base import HeadInterface
 from saddleflow.models.uma_o3.escn_md import eSCNMDBackbone, resolve_dataset_mapping
+from saddleflow.models.uma_o3.nn.so2_layers import match_split_init_
 from fairchem.core.models.uma.nn.mole import (
     MOLE,
     MOLEGlobals,
@@ -88,6 +89,7 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
                 mole_single=moe_single,
                 mole_type=moe_type,
             )
+            match_split_init_(self, mole=True)
 
     def merge_MOLE_model(self, data):
         if self.num_experts == 0:

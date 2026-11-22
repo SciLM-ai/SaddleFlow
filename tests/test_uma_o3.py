@@ -20,6 +20,7 @@ from scipy.spatial.transform import Rotation  # noqa: E402
 from saddleflow.flow.matching import build_atomic_data  # noqa: E402
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone  # noqa: E402
 from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone  # noqa: E402
+from saddleflow.models.uma_o3.nn.so2_layers import SO2_m_Conv  # noqa: E402
 from saddleflow.models.velocity_head import VelocityHead  # noqa: E402
 
 BACKBONE = {
@@ -173,9 +174,26 @@ def test_stock_model_breaks_inversion():
 
 
 # ---------------------------------------------------------------- structure
+PSEUDO_BLOCKS = ("W2_po", "W2_op", "neg_W1_pp")     # the pseudo blocks of a merged m > 0 `fc` (SO2_m_Conv.blocks)
+
+
 def _pseudo_params(m):
-    return {n: p for n, p in m.named_parameters()
-            if any(k in n for k in ("fc_p.", "fc_m0_p.", "weight_p", "affine_weight_p"))}
+    """Pseudo parameters by name, and the pseudo blocks of every merged m > 0 `fc` as "<name>[<block>]"."""
+    out = {n: p for n, p in m.named_parameters()
+           if any(k in n for k in ("fc_m0_p.", "weight_p", "affine_weight_p"))}
+    for name, mod in m.named_modules():
+        if isinstance(mod, SO2_m_Conv) and mod.pseudo_channels > 0:
+            for kind in PSEUDO_BLOCKS:
+                out[f"{name}.fc[{kind}]"] = (mod, kind)
+    return out
+
+
+def _grad(entry):
+    if isinstance(entry, tuple):
+        mod, kind = entry
+        w = mod.fc.weights if hasattr(mod.fc, "weights") else mod.fc.weight
+        return None if w.grad is None else mod.blocks(w.grad)[kind]
+    return entry.grad
 
 
 def test_pseudo_layers_are_experts_and_have_no_bias():
@@ -183,8 +201,31 @@ def test_pseudo_layers_are_experts_and_have_no_bias():
     for block in m.raw.blocks:
         for conv in (block.edge_wise.so2_conv_1, block.edge_wise.so2_conv_2):
             assert isinstance(conv.fc_m0, MOLE) and isinstance(conv.fc_m0_p, MOLE)
-            assert all(isinstance(c.fc_p, MOLE) for c in conv.so2_m_conv)
-    assert not [n for n in _pseudo_params(m) if n.endswith("bias")]
+            for c in conv.so2_m_conv:            # one merged layer per order, [ordinary | pseudo] in and out
+                assert isinstance(c.fc, MOLE) and not hasattr(c, "fc_p")
+                L = c.num_coefficients
+                assert c.fc.weights.shape[1:] == (L * (c.m_output_channels + c.m_output_pseudo_channels),
+                                                  L * (c.sphere_channels + c.pseudo_channels))
+    assert not [n for n, p in m.named_parameters() if "fc_m0_p." in n and n.endswith("bias")]
+
+
+def test_merged_layer_is_the_four_maps():
+    """The merged m > 0 layer computes o_out = W1_oo o + i W2_po p and p_out = W1_pp p + i W2_op o, with
+    (W1 + i W2)(a + i b) = (W1 a - W2 b) + i (W1 b + W2 a), written out by hand from its blocks."""
+    torch.manual_seed(0)
+    c, cp, h, hp, L = 5, 3, 4, 2, 3
+    conv = SO2_m_Conv(1, c, h, L, 2, pseudo_channels=cp, m_output_pseudo_channels=hp)
+    x = torch.randn(7, 2, L, c + cp)
+    y = conv.forward_parity(x).view(7, 2, L, h + hp)
+    b = {k: v.reshape(L * v.shape[1], L * v.shape[3]) for k, v in conv.blocks(conv.fc.weight).items()}
+    o, p = x[..., :c].reshape(7, 2, -1), x[..., c:].reshape(7, 2, -1)
+    w1_oo, w2_po, w2_op, w1_pp = b["W1_oo"], b["W2_po"], b["W2_op"], -b["neg_W1_pp"]
+    o_r = o[:, 0] @ w1_oo.T - p[:, 1] @ w2_po.T
+    o_i = o[:, 1] @ w1_oo.T + p[:, 0] @ w2_po.T
+    p_r = p[:, 0] @ w1_pp.T - o[:, 1] @ w2_op.T
+    p_i = p[:, 1] @ w1_pp.T + o[:, 0] @ w2_op.T
+    want = torch.cat((torch.stack((o_r, o_i), 1).view(7, 2, L, h), torch.stack((p_r, p_i), 1).view(7, 2, L, hp)), -1)
+    assert rel(y, want) < 1e-6
 
 
 def test_merged_experts_match():
@@ -204,7 +245,8 @@ def test_gradients_reach_pseudo_params():
     """One backward of a loss on the velocity and the final pseudo features. The only pseudo parameters without a
     gradient are those that only see zeros. The pseudo input of block 0 is always zero (no embedding writes pseudo
     channels), which silences block 0's first norm scale, its conv1 pseudo readers and the pseudo time scale of the
-    FiLM before it. The quarter-turn W2 exists only for m > 0, so block 0's hidden pseudo m = 0 parts are zero too,
+    FiLM before it (conv1's readers are its fc_m0_p and the W2_po and W1_pp blocks of its
+    merged m > 0 layers; its W2_op reads ordinary channels and trains). The quarter-turn W2 exists only for m > 0, so block 0's hidden pseudo m = 0 parts are zero too,
     which silences block 0's conv2 fc_m0_p."""
     m = Model(PSEUDO).train()
     m.raw.eval()                                       # UMA's dropouts stay off, as in FlowMatchingLoss
@@ -213,11 +255,12 @@ def test_gradients_reach_pseudo_params():
     loss = (v * torch.randn(v.shape, generator=g)).sum() \
         + (emb["node_embedding_pseudo"] * torch.randn(emb["node_embedding_pseudo"].shape, generator=g)).sum()
     loss.backward()
-    dead = {n for n, p in _pseudo_params(m).items() if p.grad is None or p.grad.abs().sum() == 0}
+    dead = {n for n, e in _pseudo_params(m).items() if (g := _grad(e)) is None or g.abs().sum() == 0}
+    conv1 = "backbone.backbone.blocks.0.edge_wise.so2_conv_1."
     assert dead == {n for n in _pseudo_params(m)
-                    if n.startswith(("backbone.backbone.blocks.0.norm_1.",
-                                     "backbone.backbone.blocks.0.edge_wise.so2_conv_1.",
-                                     "backbone.backbone.blocks.0.edge_wise.so2_conv_2.fc_m0_p."))}
+                    if n.startswith(("backbone.backbone.blocks.0.norm_1.", f"{conv1}fc_m0_p.",
+                                     "backbone.backbone.blocks.0.edge_wise.so2_conv_2.fc_m0_p."))
+                    or (n.startswith(conv1) and n.endswith(("[W2_po]", "[neg_W1_pp]")))}
     film0 = m.backbone.films[0].mlp[-1]
     assert film0.weight.grad[32:].abs().sum() == 0 and film0.weight.grad[:32].abs().sum() > 0
     assert m.backbone.films[1].mlp[-1].weight.grad[32:].abs().sum() > 0
