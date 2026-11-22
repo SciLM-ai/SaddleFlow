@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,6 +23,82 @@ from fairchem.core.models.uma.nn.radial import RadialMLP
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping
+
+
+def fused_on_cuda(fn):
+    """`fn` run through torch.compile when its first argument is a CUDA tensor, and eagerly otherwise. Used for the
+    copies around the parity matmuls (gathers, splits, the radial product, the quarter-turn, concatenations): each is
+    cheap in arithmetic but writes a whole edge tensor, and compiled they fuse into a few kernels. Set
+    SADDLEFLOW_FUSE_PARITY=0 to run them eagerly everywhere."""
+    compiled = torch.compile(fn)  # compiles on its first call
+
+    def run(*args):
+        if args[0].is_cuda and os.environ.get("SADDLEFLOW_FUSE_PARITY", "1") != "0":
+            return compiled(*args)
+        return fn(*args)
+
+    run.eager = fn
+    return run
+
+
+def rotate_parity_input(x_m: torch.Tensor, c: int) -> torch.Tensor:
+    """x_m (E, 2, L, C + Cp), the (a, b) halves of one order with [ordinary | pseudo] channels, to the input of the
+    merged matmul, xi = [o | i p] as (E, 2, L (C + Cp)), with i (a, b) = (-b, a)."""
+    x_p = x_m[..., c:]
+    xi = torch.cat((x_m[..., :c], torch.stack((-x_p[:, 1], x_p[:, 0]), dim=1)), dim=-1)
+    return xi.reshape(x_m.shape[0], 2, -1)
+
+
+def rotate_parity_output(y: torch.Tensor, h: int, num_coefficients: int) -> torch.Tensor:
+    """y (E, 2, L (H + Hp)), the output [o_out | q] of the merged matmul, to [o_out | i q] as (E, 2 L, H + Hp)."""
+    y = y.view(y.shape[0], 2, num_coefficients, -1)
+    q = y[..., h:]
+    y = torch.cat((y[..., :h], torch.stack((-q[:, 1], q[:, 0]), dim=1)), dim=-1)
+    return y.view(y.shape[0], 2 * num_coefficients, -1)
+
+
+@fused_on_cuda
+def _parity_conv_inputs(
+    x: torch.Tensor,
+    x_edge: torch.Tensor | None,
+    m_split_sizes: list[int],
+    edge_split_sizes: list[int],
+    c: int,
+) -> list[torch.Tensor]:
+    """The inputs of every matmul of a parity SO2_Convolution: [m0 ordinary (E, L0 C), m0 pseudo (E, L0 Cp),
+    xi for m = 1 (E, 2, L1 (C + Cp)), m = 2, ...], each multiplied by its radial weights when `x_edge` is given."""
+    num_edges, width = x.shape[0], x.shape[2]
+    x_by_m = x.split(m_split_sizes, dim=1)
+    x_0_o = x_by_m[0][..., :c].reshape(num_edges, -1)
+    x_0_p = x_by_m[0][..., c:].reshape(num_edges, -1)
+    if x_edge is not None:
+        x_edge_by_m = x_edge.split(edge_split_sizes, dim=1)
+        x_0_o = x_0_o * x_edge_by_m[0]
+        x_0_p = x_0_p * x_edge_by_m[1]
+    out = [x_0_o, x_0_p]
+    for j, x_m in enumerate(x_by_m[1:]):
+        x_m = x_m.view(num_edges, 2, -1, width)
+        if x_edge is not None:
+            x_m = x_m * x_edge_by_m[j + 2].view(num_edges, 1, x_m.shape[2], width)
+        out.append(rotate_parity_input(x_m, c))
+    return out
+
+
+@fused_on_cuda
+def _parity_conv_output(
+    x_0_o: torch.Tensor,
+    x_0_p: torch.Tensor,
+    ys: list[torch.Tensor],
+    num_coefficients: list[int],
+    h: int,
+    hp: int,
+) -> torch.Tensor:
+    """The output (E, coefficients, H + Hp) of a parity SO2_Convolution from the outputs of its matmuls."""
+    num_edges = x_0_o.shape[0]
+    out = [torch.cat((x_0_o.view(num_edges, -1, h), x_0_p.view(num_edges, -1, hp)), dim=2)]
+    for y, L in zip(ys, num_coefficients):
+        out.append(rotate_parity_output(y, h, L))
+    return torch.cat(out, dim=1)
 
 
 class SO2_m_Conv(torch.nn.Module):
@@ -121,14 +198,8 @@ class SO2_m_Conv(torch.nn.Module):
         """x_m: (E, 2, L, C_in + Cp_in), the (a, b) halves of one order with [ordinary | pseudo] channels.
         Returns (E, 2 L, C_out + Cp_out), the (a, b) halves of the output in the same layout, with the sign
         convention of `forward`: (W1 + i W2)(a + i b) = (W1 a - W2 b) + i (W1 b + W2 a)."""
-        num_edges = x_m.shape[0]
-        c, h = self.sphere_channels, self.m_output_channels
-        x_p = x_m[..., c:]
-        xi = torch.cat((x_m[..., :c], torch.stack((-x_p[:, 1], x_p[:, 0]), dim=1)), dim=-1)  # [o | i p]
-        y = self.fc(xi.reshape(num_edges, 2, -1)).view(num_edges, 2, self.num_coefficients, -1)
-        q = y[..., h:]
-        y = torch.cat((y[..., :h], torch.stack((-q[:, 1], q[:, 0]), dim=1)), dim=-1)  # [o_out | i q]
-        return y.view(num_edges, 2 * self.num_coefficients, -1)
+        y = self.fc(rotate_parity_input(x_m, self.sphere_channels))
+        return rotate_parity_output(y, self.m_output_channels, self.num_coefficients)
 
 
 @torch.no_grad()
@@ -672,20 +743,13 @@ class SO2_Convolution(torch.nn.Module):
         if self.rad_func is not None:
             x_edge = self.rad_func(x_edge)
 
-        x_by_m = x.split(self.m_split_sizes, dim=1)
-        if x_edge is not None:
-            x_edge_by_m = x_edge.split(self.edge_split_sizes, dim=1)
-
-        num_edges = x.shape[0]
-        channel_split = (self.sphere_channels, self.pseudo_channels)
+        # all copies before and after the matmuls happen in _parity_conv_inputs and _parity_conv_output, which fuse
+        # them into a few kernels on GPU
+        x_0_o, x_0_p, *xis = _parity_conv_inputs(
+            x, x_edge, self.m_split_sizes, self.edge_split_sizes, self.sphere_channels
+        )
 
         # m = 0: ordinary -> ordinary (with bias and the extra gate outputs), pseudo -> pseudo (no bias)
-        x_0_o, x_0_p = x_by_m[0].split(channel_split, dim=2)
-        x_0_o = x_0_o.reshape(num_edges, -1)
-        x_0_p = x_0_p.reshape(num_edges, -1)
-        if x_edge is not None:
-            x_0_o = x_0_o * x_edge_by_m[0]
-            x_0_p = x_0_p * x_edge_by_m[1]
         x_0_o = self.fc_m0(x_0_o)
         if self.extra_m0_output_channels is not None:
             x_0_extra, x_0_o = x_0_o.split(
@@ -697,24 +761,16 @@ class SO2_Convolution(torch.nn.Module):
             )
         x_0_p = self.fc_m0_p(x_0_p)
 
-        out = [
-            torch.cat(
-                (
-                    x_0_o.view(num_edges, -1, self.m_output_channels),
-                    x_0_p.view(num_edges, -1, self.m_output_pseudo_channels),
-                ),
-                dim=2,
-            )
-        ]
-
-        # m > 0: one matmul per order on [ordinary | pseudo] (SO2_m_Conv.forward_parity)
-        for m in range(1, self.mmax + 1):
-            x_m = x_by_m[m].view(num_edges, 2, -1, self.sphere_channels + self.pseudo_channels)
-            if x_edge is not None:
-                x_m = x_m * x_edge_by_m[m + 1].view(num_edges, 1, *x_m.shape[2:])
-            out.append(self.so2_m_conv[m - 1].forward_parity(x_m))
-
-        out = torch.cat(out, dim=1)
+        # m > 0: one matmul per order on xi = [o | i p] (see SO2_m_Conv)
+        ys = [m_conv.fc(xi) for m_conv, xi in zip(self.so2_m_conv, xis)]
+        out = _parity_conv_output(
+            x_0_o,
+            x_0_p,
+            ys,
+            [m_conv.num_coefficients for m_conv in self.so2_m_conv],
+            self.m_output_channels,
+            self.m_output_pseudo_channels,
+        )
 
         if self.extra_m0_output_channels is not None:
             return out, x_0_extra

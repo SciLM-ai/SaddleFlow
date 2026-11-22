@@ -264,3 +264,29 @@ def test_gradients_reach_pseudo_params():
     film0 = m.backbone.films[0].mlp[-1]
     assert film0.weight.grad[32:].abs().sum() == 0 and film0.weight.grad[:32].abs().sum() > 0
     assert m.backbone.films[1].mlp[-1].weight.grad[32:].abs().sum() > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the parity copies are compiled only on CUDA")
+def test_fused_parity_copies_match_eager(monkeypatch):
+    """The compiled copies around the parity matmuls (fused_on_cuda) give the eager outputs and gradients."""
+    m = Model(PSEUDO).cuda().train()
+    m.raw.eval()
+    batch = _batch(_cell()).to("cuda")
+    tt = torch.full((1,), 0.3, device="cuda")
+
+    def run():
+        m.zero_grad(set_to_none=True)
+        emb = m.backbone(batch, tt, batch.batch)
+        v = m.head(emb["node_embedding"], tt, batch.batch)
+        p = emb["node_embedding_pseudo"]
+        (v.square().sum() + p.square().sum()).backward()
+        return v.detach(), p.detach(), {n: q.grad.clone() for n, q in m.named_parameters() if q.grad is not None}
+
+    monkeypatch.setenv("SADDLEFLOW_FUSE_PARITY", "0")
+    v_ref, p_ref, g_ref = run()
+    monkeypatch.setenv("SADDLEFLOW_FUSE_PARITY", "1")
+    v, p, g = run()
+    assert rel(v, v_ref) < 1e-5 and rel(p, p_ref) < 1e-5
+    assert g.keys() == g_ref.keys()
+    worst = max((rel(g[n], g_ref[n]), n) for n in g if g_ref[n].norm() > 0)
+    assert worst[0] < 1e-4, worst

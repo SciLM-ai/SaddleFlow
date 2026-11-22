@@ -27,7 +27,7 @@ from saddleflow.models.uma_o3.nn.layer_norm import (
     get_normalization_layer,
 )
 from fairchem.core.models.uma.nn.mole import MOLE
-from saddleflow.models.uma_o3.nn.so2_layers import SO2_Convolution
+from saddleflow.models.uma_o3.nn.so2_layers import SO2_Convolution, fused_on_cuda
 from saddleflow.models.uma_o3.nn.so3_layers import SO3_Linear
 
 if TYPE_CHECKING:
@@ -39,6 +39,15 @@ def set_mole_ac_start_index(module: nn.Module, index: int) -> None:
     for submodule in module.modules():
         if isinstance(submodule, MOLE):
             submodule.global_mole_tensors.ac_start_idx = index
+
+
+@fused_on_cuda
+def _gather_parity_message(x_full: torch.Tensor, edge_index: torch.Tensor, c: int) -> torch.Tensor:
+    """The edge message (E, coefficients, 2 (C + Cp)) of node features x_full [O | P], in the order so2_conv_1 takes:
+    [O_src, O_dst | P_src, P_dst], with the ordinary part laid out as in the stock model."""
+    x_source = x_full[edge_index[0]]
+    x_target = x_full[edge_index[1]]
+    return torch.cat((x_source[..., :c], x_target[..., :c], x_source[..., c:], x_target[..., c:]), dim=2)
 
 
 class Edgewise(torch.nn.Module):
@@ -128,17 +137,6 @@ class Edgewise(torch.nn.Module):
             m_output_pseudo_channels=self.pseudo_channels,
         )
 
-        if self.pseudo_channels > 0:
-            # The gathered edge message is [O_src, P_src, O_dst, P_dst] along channels; so2_conv_1 expects
-            # [O_src, O_dst | P_src, P_dst], with the ordinary part laid out as in the stock model.
-            c, cp = self.sphere_channels, self.pseudo_channels
-            ar = torch.arange
-            self.register_buffer(
-                "message_channel_order",
-                torch.cat((ar(c), c + cp + ar(c), c + ar(cp), 2 * c + cp + ar(cp))),
-                persistent=False,
-            )
-
     def forward(
         self,
         x,
@@ -217,11 +215,14 @@ class Edgewise(torch.nn.Module):
         set_mole_ac_start_index(self, ac_mole_start_idx)
 
         with record_function("SO2Conv"):
-            x_message = self.backend.node_to_edge_wigner_permute(
-                x_full, edge_index, wigner
-            )
             if self.pseudo_channels > 0:
-                x_message = x_message.index_select(2, self.message_channel_order)
+                x_message = torch.bmm(
+                    wigner, _gather_parity_message(x_full, edge_index, self.sphere_channels)
+                )
+            else:
+                x_message = self.backend.node_to_edge_wigner_permute(
+                    x_full, edge_index, wigner
+                )
             x_message, x_0_gating = self.so2_conv_1(x_message, x_edge)
             x_message = self.act(x_0_gating, x_message)
             x_message = self.so2_conv_2(x_message)
