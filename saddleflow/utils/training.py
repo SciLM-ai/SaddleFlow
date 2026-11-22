@@ -750,6 +750,37 @@ def _write_profile_result(config, accelerator, window_sec: float, timed_steps: i
         "calls_per_step": k.count / n,
     } for k in top]
 
+    # Where the GPU time goes: the top kernels, kernel time by kind, and the annotated regions of the model
+    # (record_function ranges such as UMA's "edgewise"; their device time is that of the kernels they launch,
+    # forward and activation-checkpoint recompute only: backward kernels run outside them).
+    kernels = sorted((k for k in ka if _is_device(k)), key=_cuda, reverse=True)
+    top_kernels = [{"name": k.key[:160], "cuda_ms_per_step": _cuda(k) / 1e3 / n, "calls_per_step": k.count / n}
+                   for k in kernels[:30]]
+    kinds = {"matmul": ("gemm", "cutlass", "xmma", "matmul", "cublas", "nvjet"),
+             "cat_copy": ("cat", "Cat", "copy", "Copy", "memcpy", "Memcpy", "Memset", "fill"),
+             "index_scatter_gather": ("index", "scatter", "gather"),
+             "reduce": ("reduce", "Reduce", "norm", "sum"),
+             "elementwise": ("elementwise", "vectorized", "unrolled")}
+    by_kind = {kind: 0.0 for kind in (*kinds, "other")}
+    calls_by_kind = {kind: 0.0 for kind in by_kind}
+    for k in kernels:
+        kind = next((name for name, keys in kinds.items() if any(x in k.key for x in keys)), "other")
+        by_kind[kind] += _cuda(k) / 1e3 / n
+        calls_by_kind[kind] += k.count / n
+    region_names = ("edgewise", "atomwise", "SO2Conv", "obtain wigner", "generate_graph", "edge embedding",
+                    "atom embedding", "layer_radial_emb")
+
+    def _total_device(k):
+        for attr in ("device_time_total", "cuda_time_total"):
+            v = getattr(k, attr, None)
+            if v:
+                return float(v)
+        return 0.0
+
+    regions = {k.key: {"cpu_ms_per_step": float(getattr(k, "cpu_time_total", 0.0)) / 1e3 / n,
+                       "device_ms_per_step": _total_device(k) / 1e3 / n, "calls_per_step": k.count / n}
+               for k in ka if not _is_device(k) and (k.key in region_names or k.key.startswith("message passing"))}
+
     result = {
         "hostname": socket.gethostname(),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
@@ -768,6 +799,10 @@ def _write_profile_result(config, accelerator, window_sec: float, timed_steps: i
         "dataload_ms_per_step": dataload_s * 1e3 / n,
         "compute_ms_per_step": compute_s * 1e3 / n,
         "top_ops": ops,
+        "top_kernels": top_kernels,
+        "kernel_ms_by_kind": by_kind,
+        "kernel_calls_by_kind": calls_by_kind,
+        "regions": regions,
         "note": "torch.profiler overhead inflates absolute wall_ms vs a clean "
                 "bench; the launch-bound signal is cpu_dispatch_frac_pct (CPU time "
                 "in kernel launch/sync ÷ wall) and kernel_launches_per_step.",

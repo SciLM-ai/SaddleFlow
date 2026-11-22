@@ -74,6 +74,9 @@ def parse_args():
     p.add_argument("--bench-output", default=None,
                    help="benchmark run: write step time and peak GPU memory to this JSON after --max-steps; "
                         "no checkpoint, no export")
+    p.add_argument("--profile-output", default=None,
+                   help="benchmark run with torch.profiler over the timed window: write the step breakdown (top ops "
+                        "and kernels, kernel time by kind, UMA's annotated regions) to this JSON")
     p.add_argument("--bench-warmup-steps", type=int, default=0, help="benchmark run: steps before timing starts")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     return p.parse_args()
@@ -147,6 +150,7 @@ def main():
                          save_every_epochs=args.num_epochs + 1, init_weights=None if pseudo else str(init),
                          max_steps=args.max_steps,
                          bench_output=args.bench_output, bench_warmup_steps=args.bench_warmup_steps,
+                         profile_output=args.profile_output,
                          extras={"init": f"{args.init}@{args.revision}", "train_traj": args.train_traj,
                                  "conv_layer_separation": args.conv_layer_separation,
                                  "pseudo_channels": args.pseudo_channels,
@@ -154,7 +158,7 @@ def main():
                                  "pseudo_start": args.pseudo_start if pseudo else None,
                                  "pseudo_norm_compensation": args.pseudo_norm_compensation})
     train(loss_module, dataset, cfg, param_groups=param_groups)
-    if args.bench_output:
+    if args.bench_output or args.profile_output:
         return
 
     # Export the EMA weights like the release: backbone (with its FiLM and flag layers) and velocity head.
