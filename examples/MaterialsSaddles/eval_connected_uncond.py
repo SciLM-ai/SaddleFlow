@@ -12,11 +12,21 @@ flag marks every mobile atom. Then, for each SaddleFlow endpoint, on UMA-S-1.2:
     2. Sella refines the endpoint at order k (order 1 for k = 0) to the refined point. --eta is the finite-difference
        step of Sella's Hessian-vector products: 5e-3 A, not Sella's 1e-4, which amplifies the noise of GPU forces.
     3. Hessian at the refined point: its index, the distance from the endpoint, and the barrier from the minimum.
-    4. If the refined point has index 1 and a barrier of at most 1 eV: nudge it both ways along the negative mode and
-       relax with FIRE. It is connected if at least one side comes within 0.2 A of the dataset minimum.
+    4. If the refined point has index 1 and a barrier of at most --max-barrier (1 eV): nudge it both ways along the
+       negative mode and relax with FIRE. It is connected if at least one side comes within 0.2 A of the dataset minimum.
 
-Success: index 1 at the endpoint, connected first-order saddle within 0.2 A, barrier at most 1 eV. Near success: the same
-from index 0. Stayed at the minimum: the endpoint is within 0.2 A of the minimum. Anything else is a failure. Distance is
+--hessian picks how steps 1 and 3 get the curvature:
+    dense   (default) the full central-difference Hessian over the free coordinates: 2 force calls per coordinate, all
+            eigenvalues. Exact index; fine for oc22-sized cells, slow for large slabs (771 free coordinates: ~1,500
+            calls per Hessian).
+    lowest  the --n-modes (3) lowest eigenpairs by LOBPCG on central-difference Hessian-vector products
+            (saddleflow.classical_saddle_search.verify.lowest_modes_block, as in examples/Al_adatom/sella_check.py),
+            translations projected out when no atom is fixed: ~150-250 calls. The index is exact up to n_modes - 1;
+            when all n_modes eigenvalues are negative it is recorded as n_modes ("at least"), and Sella runs at that
+            order. Success and near success only need indices 0 and 1, so the verdicts are unaffected.
+
+Success: index 1 at the endpoint, connected first-order saddle within 0.2 A, barrier at most --max-barrier. Near
+success: the same from index 0. Stayed at the minimum: the endpoint is within 0.2 A of the minimum. Anything else is a failure. Distance is
 the largest per-atom move, rigid shift removed for cells with no fixed atoms.
 
 Writes to <out-dir>:
@@ -25,6 +35,9 @@ Writes to <out-dir>:
     results.json    the same rows with positions, forces, eigenvalues and each relaxation (one endpoint per line)
     minima.traj, endpoints.json, results.jsonl      what a rerun reuses
     model_mode.txt  the mode the model ran in: stock, or conv_layer_separation (config.json, checked at load)
+
+minima.traj and endpoints.json may also be written beforehand (examples/Al_adatom/connected_inputs.py does, for the
+Al(100) + adatom minimum and sample.py's endpoints): the checks then run on those endpoints with no rollout.
 """
 import argparse
 import csv
@@ -44,6 +57,7 @@ from ase.optimize import FIRE
 
 from saddleflow.classical_saddle_search import MinimumModeEstimator, PESBackend, run_sella
 from saddleflow.classical_saddle_search.pes_backend import make_uma_calculator
+from saddleflow.classical_saddle_search.verify import lowest_modes_block
 from saddleflow.data import MaterialsSaddlesDataset, TrajTripletDataset
 
 REVISIONS = {"fm1": "main", "fm2": "fm2"}
@@ -57,7 +71,7 @@ NEAR = 0.2              # A: a saddle this close to the endpoint counts as reach
 RETURNED = 0.2          # A: a relaxation this close to the minimum has returned to it
 RELAX_FMAX = 0.005      # eV/A
 RELAX_STEPS = 1000
-MAX_BARRIER = 1.0       # eV: saddles above this do not count
+MAX_BARRIER = 1.0       # eV: saddles above this do not count (--max-barrier)
 STAYED = 0.2            # A: an endpoint this close to the minimum never left it
 
 CALCULATORS = {}        # one UMA calculator per task, per worker
@@ -65,7 +79,7 @@ CALCULATORS = {}        # one UMA calculator per task, per worker
 CSV_COLUMNS = ["minimum", "eval", "formula", "n_atoms", "task",
                "endpoint_index", "endpoint_fmax", "endpoint_to_minimum",
                "status", "sella_calls", "refined_index", "refined_fmax", "distance", "barrier", "connected",
-               "outcome", "verdict", "error"]
+               "outcome", "verdict", "error", "hessian", "endpoint_mode_calls", "refined_mode_calls"]
 
 
 def parse_args():
@@ -77,7 +91,12 @@ def parse_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eta", type=float, default=5e-3, help="finite-difference step (A) inside Sella")
     p.add_argument("--workers", type=int, default=8, help="processes running Hessians, Sella and relaxations")
-    p.add_argument("--out-dir", help="default eval_connected/<model>_<dataset>_<n_minima>x<n_evals>_seed<seed>_eta<eta>")
+    p.add_argument("--hessian", choices=["dense", "lowest"], default="dense",
+                   help="curvature at the endpoint and the refined point: the full Hessian, or the lowest --n-modes")
+    p.add_argument("--n-modes", type=int, default=3, help="--hessian lowest: eigenpairs computed")
+    p.add_argument("--max-barrier", type=float, default=MAX_BARRIER, help="eV: saddles above this do not count")
+    p.add_argument("--out-dir", help="default eval_connected/<model>_<dataset>_<n_minima>x<n_evals>_seed<seed>_eta<eta>"
+                                     "[_lowest<n>][_barrier<eV>]")
     return p.parse_args()
 
 
@@ -169,11 +188,20 @@ def distance(a, b):
     return float(np.linalg.norm(d, axis=1).max())
 
 
-def hessian_index(pes, x):
-    """(index, eigenvalues, eigenvectors) of the full Hessian over the free coordinates."""
-    estimator = MinimumModeEstimator(backend="dense")
-    values, vectors, _ = estimator.lowest_modes(pes, x, n_modes=pes.dofs.dimension)
-    return int(np.sum(values < NEGATIVE)), values, vectors
+def hessian_index(pes, x, hessian="dense", n_modes=3):
+    """(index, eigenvalues, eigenvectors, force calls) over the free coordinates, lowest eigenvalue first.
+
+    dense: the full Hessian, every eigenpair. lowest: the n_modes lowest by LOBPCG; an index of n_modes means at
+    least n_modes."""
+    before = pes.force_calls
+    if hessian == "dense":
+        estimator = MinimumModeEstimator(backend="dense")
+        values, vectors, _ = estimator.lowest_modes(pes, x, n_modes=pes.dofs.dimension)
+    elif hessian == "lowest":
+        values, vectors, _ = lowest_modes_block(pes, x, k=min(n_modes, pes.dofs.dimension - 1))
+    else:
+        raise ValueError(f"unknown hessian {hessian!r}")
+    return int(np.sum(values < NEGATIVE)), values, vectors, pes.force_calls - before
 
 
 def all_forces(pes, x):
@@ -222,7 +250,8 @@ def evaluate(job):
     """Run the checks on one SaddleFlow endpoint; returns one row of results."""
     minimum, positions = job["atoms"], np.array(job["positions"])
     row = dict(minimum=job["minimum"], eval=job["eval"], formula=minimum.get_chemical_formula(), n_atoms=len(minimum),
-               task=minimum.info["task_name"], endpoint_positions=rounded(positions))
+               task=minimum.info["task_name"], endpoint_positions=rounded(positions),
+               hessian=job["hessian"], max_barrier=job["max_barrier"])
     try:
         calc = calculator(minimum.info["task_name"])
         endpoint = minimum.copy()
@@ -235,7 +264,7 @@ def evaluate(job):
         row["endpoint_to_minimum"] = distance(minimum, endpoint)
         row["endpoint_fmax"] = pes.dofs.force_metrics(pes.forces(x))[1]
         row["endpoint_forces"] = rounded(all_forces(pes, x))
-        row["endpoint_index"], values, _ = hessian_index(pes, x)
+        row["endpoint_index"], values, _, row["endpoint_mode_calls"] = hessian_index(pes, x, job["hessian"], job["n_modes"])
         row["endpoint_eigenvalues"] = rounded(values)
 
         # 2. refine at that order
@@ -255,13 +284,13 @@ def evaluate(job):
             return row
 
         # 3. the refined point
-        index, values, vectors = hessian_index(pes, refined)
+        index, values, vectors, row["refined_mode_calls"] = hessian_index(pes, refined, job["hessian"], job["n_modes"])
         row["refined_index"] = index
         row["refined_eigenvalues"] = rounded(values)
         row["barrier"] = pes.energy(refined) - energy_of_minimum
 
         # 4. connected to the minimum
-        if index == 1 and row["barrier"] <= MAX_BARRIER:
+        if index == 1 and row["barrier"] <= job["max_barrier"]:
             row["relaxations"] = relax_sides(pes, refined, values[0], vectors[:, 0], minimum, calc)
             row["connected"] = any(side["returned"] for side in row["relaxations"])
     except Exception as exc:                # one bad structure must not lose the run
@@ -288,8 +317,9 @@ def outcome(row):
         return "refined to a minimum"
     if end >= 2:
         return "refined to a higher-order saddle"
-    if row["barrier"] > MAX_BARRIER:
-        return f"first-order saddle above {MAX_BARRIER} eV"
+    cap = row.get("max_barrier", MAX_BARRIER)
+    if row["barrier"] > cap:
+        return f"first-order saddle above {cap:g} eV"
     if not near:
         return f"first-order saddle more than {NEAR} A away"
     return f"first-order saddle within {NEAR} A, " + ("connected" if row["connected"] else "not connected")
@@ -315,7 +345,10 @@ def report(args, minima, rows, mode):
               "2": [r for r in rows if r["endpoint_index"] == 2],
               ">= 3": [r for r in rows if r["endpoint_index"] >= 3]}
 
-    lines = [f"Connected-saddle evaluation: {args.model} on {args.dataset}", f"Model mode: {mode}", "=" * 100, "",
+    curvature = ("full Hessian" if args.hessian == "dense" else
+                 f"lowest {args.n_modes} eigenpairs (LOBPCG; an index of {args.n_modes} means at least {args.n_modes})")
+    lines = [f"Connected-saddle evaluation: {args.model} on {args.dataset}", f"Model mode: {mode}",
+             f"Curvature: {curvature}; barrier limit {args.max_barrier:g} eV", "=" * 100, "",
              f"{len(minima)} minima x {args.n_evals} rollouts = {n} SaddleFlow endpoints; {len(errors)} errors", "",
              "HESSIAN INDEX AT THE SADDLEFLOW ENDPOINT",
              "  index                       count   share   fmax p50 (eV/A)"]
@@ -366,6 +399,10 @@ def main():
     args = parse_args()
     dataset = Path(args.dataset).resolve()
     name = f"{Path(args.model).name}_{dataset.parent.name}_{dataset.stem}_{args.n_minima}x{args.n_evals}_seed{args.seed}_eta{args.eta:g}"
+    if args.hessian == "lowest":
+        name += f"_lowest{args.n_modes}"
+    if args.max_barrier != MAX_BARRIER:
+        name += f"_barrier{args.max_barrier:g}"
     out = Path(args.out_dir or f"eval_connected/{name}")
     out.mkdir(parents=True, exist_ok=True)
 
@@ -391,7 +428,12 @@ def main():
     results_path = out / "results.jsonl"
     rows = [json.loads(line) for line in results_path.read_text().splitlines()] if results_path.exists() else []
     done = {(r["minimum"], r["eval"]) for r in rows}
-    jobs = [dict(e, atoms=minima[e["minimum"]], eta=args.eta) for e in endpoints if (e["minimum"], e["eval"]) not in done]
+    for row in rows:               # a rerun must not mix settings (rows from before these options were dense, 1 eV)
+        if (row.get("hessian", "dense"), row.get("max_barrier", MAX_BARRIER)) != (args.hessian, args.max_barrier):
+            raise SystemExit(f"{results_path} was written with --hessian {row.get('hessian', 'dense')} --max-barrier "
+                             f"{row.get('max_barrier', MAX_BARRIER):g}; use another --out-dir")
+    jobs = [dict(e, atoms=minima[e["minimum"]], eta=args.eta, hessian=args.hessian, n_modes=args.n_modes,
+                 max_barrier=args.max_barrier) for e in endpoints if (e["minimum"], e["eval"]) not in done]
 
     with multiprocessing.get_context("spawn").Pool(args.workers, initializer=use_one_gpu) as pool, results_path.open("a") as f:
         for row in pool.imap_unordered(evaluate, jobs):
