@@ -9,7 +9,7 @@ draws, paired by eval). A draw finds a saddle when its verdict is success or nea
 first-order saddle within 0.2 A of the endpoint, connected to the minimum, with a barrier at most the run's
 --max-barrier.
 
-The saddles of every run are pooled and grouped two ways (sella_check.Geometry, symmetry_balance):
+The saddles of every run are pooled and grouped two ways (sella_check.Geometry):
     structures   within 0.2 A of each other, identical atoms allowed to swap
     classes      structures one in-plane symmetry operation about the adatom apart (rotations by 90, 180, 270, four
                  mirrors): the same hop at another orientation
@@ -32,10 +32,56 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from sella_check import SAME, Geometry                          # noqa: E402
-from symmetry_balance import classes, may_match, signature      # noqa: E402
+from sella_check import SAME, Geometry      # noqa: E402
 
 FOUND = ("success", "near success")
+
+
+# Symmetry classes of saddles: a saddle and its copies under the in-plane operations about the adatom
+# (sella_check.Geometry) are one class. Moved here from the mirror-symmetry balance analysis so this evaluation needs
+# nothing else.
+OFF_SITE = 0.3      # A: an atom this far from every site of the minimum has left its site
+
+
+def signature(geo, pos):
+    """What the operations leave unchanged: the sorted in-plane distances from the adatom's column and the sorted
+    heights of the atoms that have left their sites, and the sorted heights of all atoms."""
+    sites = geo.minimum.positions[geo.mobile]
+    d = np.linalg.norm(geo.mic(pos[:, None, :] - sites[None, :, :]), axis=-1).min(1)
+    off = pos[d > OFF_SITE]
+    rel = geo.mic(off - geo.centre)
+    return np.sort(np.linalg.norm(rel[:, :2], axis=1)), np.sort(off[:, 2]), np.sort(pos[:, 2])
+
+
+def may_match(a, b):
+    """A necessary condition for two structures to be one operation apart (within SAME)."""
+    return all(len(x) == len(y) and (len(x) == 0 or np.abs(x - y).max() < SAME) for x, y in zip(a, b))
+
+
+def classes(geo, saddles=None):
+    """Union-find over saddles (mobile-atom positions; default the dataset's): i and j are one class when an operation
+    maps saddle i onto saddle j. Returns each saddle's class label (the index of a member)."""
+    saddles = geo.ref if saddles is None else saddles
+    parent = list(range(len(saddles)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    sig = [signature(geo, r) for r in saddles]
+    for i, r in enumerate(saddles):
+        candidates = [j for j in range(i + 1, len(saddles)) if root(j) != root(i) and may_match(sig[i], sig[j])]
+        for M in geo.ops.values():
+            if not candidates:
+                break
+            moved = geo.apply(r, M)
+            for j in list(candidates):
+                if geo.set_distance(moved, saddles[j]) < SAME:
+                    parent[root(j)] = root(i)
+                    candidates.remove(j)
+    return [root(i) for i in range(len(saddles))]
 
 
 def read_rows(directory):
