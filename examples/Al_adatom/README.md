@@ -52,6 +52,27 @@ scheduler ticks, one per GPU per step. Each training checkpoint is about 22 GB (
   are not listed). A saddle search from the endpoint tells those apart: `saddleflow.search.find_saddles` runs Sella on
   proposals.
 
+## Trajectory bias (inference only)
+
+`sample.py --traj_bias` turns later draws away from the hops earlier draws took (`saddleflow/flow/traj_bias.py`; in
+Python, `SaddleFlow.propose(..., traj_bias={...})`). It borrows from metadynamics: every finished draw leaves hills of
+bias at the directions, seen from the minimum, that its trajectory passed through (by default the model's predicted
+endpoint at each Euler step of the first pass, and the final endpoint), and a later draw heading into a hill is turned
+away from it. A run of hills along a trajectory is, seen from the minimum, a cone around it.
+
+- The turn is a rotation of the predicted displacement about the minimum: it changes where the draw is heading, not how
+  far. It grows as `1 - exp(-r / length)` with the distance `r` from the minimum, and is capped at a fraction
+  (`--traj_bias_max_push`, 0.3) of the model's own move, so the bias adds to the model's field instead of replacing it.
+- Hills are well-tempered (`--traj_bias_tempering`): they shrink where bias has already built up, so repeat visits do
+  not build a bias that throws draws far from anything the model was trained on.
+- Hills are 20° wide (`--traj_bias_width`): on this surface the nearest other saddle is a median 53° away, as seen from
+  the minimum, while a 0.3 Å ball around a 3 Å hop covers only about 6°.
+- `--traj_bias_symmetric` also blocks each hop's copies under the in-plane symmetry operations about the adatom.
+
+`run_al_traj_bias.sh` runs the test: the same 2000 ball draws with and without the bias in several settings,
+`traj_bias_report.py` (distinct endpoints and repeats per centre atom, endpoint forces, what the bias did), then Sella
+through `eval_connected_uncond.py` on the most promising settings.
+
 ## Files
 
 | file | what it is |
@@ -59,4 +80,5 @@ scheduler ticks, one per GPU per step. Each training checkpoint is about 22 GB (
 | `train.py` | fine-tunes FM2 on the triplets with FM2's recipe and exports `<output-dir>/release` |
 | `sample.py` | runs a model from the minimum (`movers`, `all` or `ball` atoms), five passes of four Euler steps |
 | `score.py` | hits, fall-backs, distinct saddles and recall against the dataset |
+| `traj_bias_report.py`, `run_al_traj_bias.sh` | the trajectory-bias test: settings, report, Sella checks |
 | `al_triplets.traj` | the 353 `[R, S, P]` triplets |
