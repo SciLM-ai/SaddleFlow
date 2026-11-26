@@ -63,8 +63,9 @@ class SaddleFlow(nn.Module):
     `config` holds the UMA backbone configuration (`backbone`), the blocks that carry a time-FiLM
     (`film_blocks`), the head depth (`head_depth`), the tasks the model was trained on (`tasks`, with any
     remapping such as oc22 -> oc20), the inference defaults (`inference`), whether the backbone takes a per-atom
-    flag of the displaced atoms (`flag`) and whether its conv layers are separated (`conv_layer_separation`, absent
-    for no; saddleflow.models.conv_layer_separation). `mode` says which of the two the loaded model runs.
+    flag of the displaced atoms (`flag`), whether its conv layers are separated (`conv_layer_separation`, absent
+    for no; saddleflow.models.conv_layer_separation) and whether it takes a soft-mode condition (`soft_condition`,
+    absent for no; saddleflow.flow.soft_modes). `mode` says which of the conv-layer variants the loaded model runs.
     """
 
     def __init__(self, config: dict):
@@ -79,6 +80,7 @@ class SaddleFlow(nn.Module):
         raw = eSCNMDMoeBackbone(**{**config["backbone"], **_INFERENCE_OVERRIDES})
         self.backbone = TimeFiLMBackbone(raw, inject_block_indices=list(config["film_blocks"]),
                                          inject_force=False, inject_flag=bool(config.get("flag", False)),
+                                         inject_hint=bool(config.get("soft_condition")),
                                          conv_layer_separation=bool(config.get(SEPARATION_KEY, False)))
         self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
                                           depth=int(config["head_depth"]))
@@ -146,18 +148,23 @@ class SaddleFlow(nn.Module):
                 "charge": int(atoms.info.get("charge", 0)), "spin": int(atoms.info.get("spin", 0))}
 
     @torch.no_grad()
-    def _integrate(self, xs: list[torch.Tensor], recs: list[dict], steps: int) -> list[torch.Tensor]:
-        """`steps` forward-Euler steps from t = 0 to 1 for a batch of systems (one network call per step)."""
+    def _integrate(self, xs: list[torch.Tensor], recs: list[dict], steps: int,
+                   conditions: list[torch.Tensor] | None = None) -> list[torch.Tensor]:
+        """`steps` forward-Euler steps from t = 0 to 1 for a batch of systems (one network call per step).
+        `conditions`: per-system (N, 3) soft-mode conditions, for a model with a condition input (zero if None)."""
         dev, B = self.device, len(xs)
         sizes = [int(r["Z"].shape[0]) for r in recs]
         fixed = torch.cat([r["fixed"] for r in recs]).to(dev)
         flag = torch.cat([r["flag"] for r in recs]).float().to(dev) if self.backbone.inject_flag else None
+        hint = None
+        if self.backbone.inject_hint:
+            hint = (torch.cat(conditions) if conditions is not None else torch.zeros(sum(sizes), 3)).float().to(dev)
         for k in range(steps):
             t = torch.full((B,), k / steps, dtype=torch.float32, device=dev)
             data = [build_atomic_data(x, r["Z"], r["cell"], r["task_name"], r["charge"], r["spin"], r["fixed"])
                     for x, r in zip(xs, recs)]
             batch = data_list_collater(data, otf_graph=True).to(dev)
-            h = self.backbone(batch, t, batch.batch, flag=flag)["node_embedding"]
+            h = self.backbone(batch, t, batch.batch, hint=hint, flag=flag)["node_embedding"]
             v = self.velocity_head(h, t, batch.batch)
             v = apply_output_projections(v, fixed, batch.batch, B).cpu().float()
             xs = [wrap_positions(x + dv / steps, r["cell"]) for x, dv, r in zip(xs, torch.split(v, sizes), recs)]
@@ -167,7 +174,7 @@ class SaddleFlow(nn.Module):
                 passes: int | None = None, steps: int | None = None, seed: int | None = None,
                 task_name: str | None = None, batch_size: int = 16, return_passes: bool = False,
                 atoms_to_move: Sequence[int] | Sequence[Sequence[int]] | None = None,
-                radius: float | None = None) -> list[Atoms] | list[list[Atoms]]:
+                radius: float | None = None, condition=None) -> list[Atoms] | list[list[Atoms]]:
         """Propose `n` saddle points for each input structure.
 
         Args:
@@ -185,6 +192,10 @@ class SaddleFlow(nn.Module):
                 mobile atom. One list of indices for every structure, or one list per structure.
             radius: with `atoms_to_move`, use instead every mobile atom within `radius` (A, minimum image) of those
                 atoms (an atom of interest and a cutoff).
+            condition: soft-mode condition, for a model whose config has `soft_condition` (otherwise refused): an
+                (N, 3) field for every draw, or an (n, N, 3) array of one field per draw (e.g. from
+                saddleflow.flow.soft_modes.random_condition); for a list of structures, one of these per structure.
+                None runs the model with the zero field ("no condition").
 
         Returns:
             For one input structure, a list of `n` structures; for a list, one such list per structure.
@@ -200,8 +211,22 @@ class SaddleFlow(nn.Module):
         single = isinstance(atoms, Atoms)
         structures = [atoms] if single else list(atoms)
         gen = torch.Generator().manual_seed(seed) if seed is not None else None
+        if condition is not None and not self.backbone.inject_hint:
+            raise ValueError("condition was given, but this model has no soft-mode condition input")
+        conds = None
+        if condition is not None:
+            per = [condition] if single else list(condition)
+            if len(per) != len(structures):
+                raise ValueError(f"condition: {len(per)} entries for {len(structures)} structures")
+            conds = []
+            for c, at in zip(per, structures):
+                c = torch.as_tensor(np.asarray(c), dtype=torch.float32)
+                c = c.expand(n, -1, -1) if c.dim() == 2 else c
+                if tuple(c.shape) != (n, len(at), 3):
+                    raise ValueError(f"condition of shape {tuple(c.shape)}, expected ({len(at)}, 3) or ({n}, {len(at)}, 3)")
+                conds.append(c)
 
-        jobs = []                                            # (structure index, draw, record, start)
+        jobs = []                                            # (structure index, draw, record, start, condition)
         per_structure = atoms_to_move is not None and len(atoms_to_move) and not np.isscalar(atoms_to_move[0])
         for i, at in enumerate(structures):
             rec = self._record(at, task_name)
@@ -221,20 +246,22 @@ class SaddleFlow(nn.Module):
                 noise = noise * moved.float().unsqueeze(1)
                 if self.backbone.inject_flag and not bool(rec["fixed"].any()) and bool(moved.all()):
                     noise = noise - noise.mean(0)            # every atom noised, no anchor: no rigid shift (as trained)
-                jobs.append((i, d, rec, wrap_positions(pos + sigma * noise, rec["cell"])))
+                jobs.append((i, d, rec, wrap_positions(pos + sigma * noise, rec["cell"]),
+                             conds[i][d] if conds is not None else None))
 
         out = [[None] * n for _ in structures]
         with _no_tf32():
             for s0 in range(0, len(jobs), batch_size):
                 chunk = jobs[s0:s0 + batch_size]
                 xs, recs = [j[3].clone() for j in chunk], [j[2] for j in chunk]
+                cond = [j[4] for j in chunk] if conds is not None else None
                 trace = [[x.numpy().copy()] for x in xs] if return_passes else None
                 for _ in range(passes):
-                    xs = self._integrate(xs, recs, steps)
+                    xs = self._integrate(xs, recs, steps, conditions=cond)
                     if return_passes:
                         for tr, x in zip(trace, xs):
                             tr.append(x.numpy().copy())
-                for j, (i, d, rec, _) in enumerate(chunk):
+                for j, (i, d, rec, _, c) in enumerate(chunk):
                     prop = structures[i].copy()
                     prop.calc = None
                     prop.set_positions(xs[j].numpy().astype(float), apply_constraint=False)
@@ -246,5 +273,7 @@ class SaddleFlow(nn.Module):
                         prop.info["saddleflow_atoms"] = np.flatnonzero(rec["flag"].numpy())
                     if return_passes:
                         prop.info["passes"] = np.stack(trace[j], 0)
+                    if c is not None:
+                        prop.info["saddleflow_condition"] = c.numpy().copy()
                     out[i][d] = prop
         return out[0] if single else out

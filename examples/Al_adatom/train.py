@@ -25,6 +25,17 @@ pseudo channels (--pseudo-start conv_layer_separation: the start is FM2 with con
 the per-atom channels, which start at zero (saddleflow.models.uma_o3.from_stock). --pseudo-num-experts gives the
 pseudo weights experts of their own (0: one shared weight; K: K experts with their own router), independent of FM2's
 32 (saddleflow.models.uma_o3.nn.pseudo_experts); the default keeps them in FM2's experts.
+
+Soft-mode condition (saddleflow.flow.soft_modes; off unless --soft-modes is given): the backbone also takes a per-atom
+field through a zero-initialised HintFiLM before every time-FiLM block. A record starting at a minimum in --soft-modes
+(soft_modes.py writes the reactant's) gets its start -> saddle displacement projected onto the --soft-condition-k
+softest modes (with --soft-condition-radius r: the local modes of the mobile atoms within r of the saddle's most-moving
+atom, a block of the stored Hessian), normalised and tilted within --soft-condition-tilt degrees; with probability
+--soft-condition-drop-prob, and for every record whose start has no modes (the products), the field is zero. The new
+layers train at --soft-condition-lr. Combines with --conv-layer-separation and --pseudo-channels.
+
+    python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_soft_k4_r5 \
+        --soft-modes examples/Al_adatom/runs/soft_modes/reactant.npz --soft-condition-k 4 --soft-condition-radius 5
 """
 
 import argparse
@@ -37,6 +48,7 @@ from safetensors.torch import save_file
 
 from saddleflow.data import TrajTripletDataset
 from saddleflow.flow import FlowMatchingConfig, FlowMatchingLoss
+from saddleflow.flow.soft_modes import SoftConditionDataset, SoftModeTable
 from saddleflow.models import GlobalAttn, VelocityHead
 from saddleflow.models.conv_layer_separation import check_mode
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone
@@ -75,6 +87,15 @@ def parse_args():
     p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
                    help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly FM2 "
                         "without W2 (the norms' RMS runs over both kinds of channels)")
+    p.add_argument("--soft-modes", nargs="+", default=None,
+                   help="soft-mode condition: .npz files of minima's modes (soft_modes.py); off when not given")
+    p.add_argument("--soft-condition-k", type=int, default=16, help="softest modes the condition is projected onto")
+    p.add_argument("--soft-condition-radius", type=float, default=None,
+                   help="local soft modes within this radius (A) of the most-moving atom; default: global modes")
+    p.add_argument("--soft-condition-tilt", type=float, default=0.0, help="cone of the training condition (degrees)")
+    p.add_argument("--soft-condition-drop-prob", type=float, default=0.2,
+                   help="share of records with modes trained with the zero condition")
+    p.add_argument("--soft-condition-lr", type=float, default=1e-3, help="learning rate of the condition layers")
     p.add_argument("--max-steps", type=int, default=0, help="stop after N optimizer steps (0: the full run)")
     p.add_argument("--bench-output", default=None,
                    help="benchmark run: write step time and peak GPU memory to this JSON after --max-steps; "
@@ -97,6 +118,16 @@ def main():
         raise SystemExit(f"{args.init}@{args.revision} has no per-atom flag input; FM2's recipe needs one")
 
     dataset = TrajTripletDataset(args.train_traj, default_task_name="oc20", stats_cache=str(out / "dataset_stats.json"))
+    soft = args.soft_modes is not None
+    if soft:
+        table = SoftModeTable.load(args.soft_modes)
+        dataset = SoftConditionDataset(dataset, table, k=args.soft_condition_k, tilt_deg=args.soft_condition_tilt,
+                                       drop_prob=args.soft_condition_drop_prob, radius=args.soft_condition_radius)
+        with_modes = sum(dataset.modes_of(i, dataset.dataset[i]) is not None for i in range(len(dataset)))
+        print(f"[train] soft-mode condition: k {args.soft_condition_k}, "
+              f"{'global' if args.soft_condition_radius is None else f'local r {args.soft_condition_radius} A'}, "
+              f"tilt {args.soft_condition_tilt} deg, drop {args.soft_condition_drop_prob}; "
+              f"{with_modes} of {len(dataset)} records start at a minimum with modes")
     steps = args.num_epochs * -(-len(dataset) // args.batch_size)
     print(f"[train] {len(dataset)} records ({len(dataset) // 2} triplets x 2 directions), {steps} steps, init {init}")
 
@@ -123,7 +154,7 @@ def main():
         for prm in blk.parameters():
             prm.requires_grad_(True)
     backbone = TimeFiLMBackbone(raw, inject_block_indices=release_cfg["film_blocks"], inject_flag=True,
-                                conv_layer_separation=args.conv_layer_separation).to(args.device)
+                                inject_hint=soft, conv_layer_separation=args.conv_layer_separation).to(args.device)
     print(f"[train] mode={check_mode(backbone, args.conv_layer_separation)}")
     attn = GlobalAttn(sphere_channels=raw.sphere_channels, lmax=raw.lmax, num_heads=8, num_layers=0).to(args.device)
     head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
@@ -133,6 +164,9 @@ def main():
         head_params += list(m.parameters())
     param_groups = [{"name": "head_attn_film", "params": head_params, "lr": args.learning_rate},
                     {"name": "uma_unfrozen", "params": [p for p in raw.parameters() if p.requires_grad], "lr": args.uma_lr}]
+    if soft:
+        param_groups.append({"name": "soft_condition", "params": list(backbone.hint_films.parameters()),
+                             "lr": args.soft_condition_lr})
 
     loss_module = FlowMatchingLoss(
         FlowMatchingConfig(mode=1, mover_start_prob=1.0, mover_sigma=release_cfg["inference"]["sigma"],
@@ -168,7 +202,11 @@ def main():
                                  "pseudo_hidden_channels": args.pseudo_hidden_channels,
                                  "pseudo_start": args.pseudo_start if pseudo else None,
                                  "pseudo_num_experts": args.pseudo_num_experts,
-                                 "pseudo_norm_compensation": args.pseudo_norm_compensation})
+                                 "pseudo_norm_compensation": args.pseudo_norm_compensation,
+                                 "soft_modes": args.soft_modes, "soft_condition_k": args.soft_condition_k,
+                                 "soft_condition_tilt": args.soft_condition_tilt,
+                                 "soft_condition_radius": args.soft_condition_radius,
+                                 "soft_condition_drop_prob": args.soft_condition_drop_prob})
     train(loss_module, dataset, cfg, param_groups=param_groups)
     if args.bench_output or args.profile_output:
         return
@@ -183,11 +221,17 @@ def main():
     release_cfg["conv_layer_separation"] = bool(args.conv_layer_separation)
     if pseudo:
         release_cfg["pseudo_start"] = args.pseudo_start     # how training started; loading does not need it
+    if soft:     # from_pretrained builds the condition input from this key; sample.py reads k
+        release_cfg["soft_condition"] = {"k": args.soft_condition_k, "radius": args.soft_condition_radius,
+                                         "tilt": args.soft_condition_tilt,
+                                         "drop_prob": args.soft_condition_drop_prob, "modes": args.soft_modes}
     release_cfg["training_run"] = (f"FM2 fine-tuned on {Path(args.train_traj).name} ({args.num_epochs} epochs"
                                    f"{', conv-layer separation' if args.conv_layer_separation else ''}"
                                    f"{f', uma_o3 pseudo channels {args.pseudo_channels}' if pseudo else ''}"
                                    f"{f', pseudo hidden {args.pseudo_hidden_channels}' if args.pseudo_hidden_channels and pseudo else ''}"
-                                   f"{f', started from {args.pseudo_start}' if pseudo else ''})")
+                                   f"{f', started from {args.pseudo_start}' if pseudo else ''}"
+                                   f"{f', soft-mode condition k {args.soft_condition_k}' if soft else ''}"
+                                   f"{f' local r {args.soft_condition_radius} A' if soft and args.soft_condition_radius else ''})")
     (rel / "config.json").write_text(json.dumps(release_cfg, indent=2) + "\n")
     print(f"[train] wrote {rel}: run it with  python examples/Al_adatom/sample.py --model {rel}")
 

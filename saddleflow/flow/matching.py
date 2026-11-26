@@ -1105,7 +1105,8 @@ class FlowMatchingLoss(nn.Module):
         if isinstance(self.backbone, TimeFiLMBackbone):
             flag_all = (torch.cat(flag_list, dim=0).to(device).float()
                         if self.config.mover_flag and self.backbone.inject_flag else None)
-            backbone_call = lambda f=None: self.backbone(batch_data, t_tensor, batch_idx, force=f, flag=flag_all)
+            backbone_call = lambda f=None: self.backbone(batch_data, t_tensor, batch_idx, force=f, hint=hint_all,
+                                                         flag=flag_all)
         else:
             backbone_call = lambda f=None: self.backbone(batch_data)
 
