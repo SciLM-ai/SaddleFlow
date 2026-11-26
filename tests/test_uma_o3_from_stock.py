@@ -19,7 +19,7 @@ from test_uma_o3 import BACKBONE, _batch, _cell, _randomise_zero_params, _transf
 from saddleflow.models.conv_layer_separation import apply_conv_layer_separation  # noqa: E402
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone  # noqa: E402
 from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone  # noqa: E402
-from saddleflow.models.uma_o3.from_stock import _rows, _weight, load_stock_state  # noqa: E402
+from saddleflow.models.uma_o3.from_stock import _fc_blocks, _rows, _weight, load_stock_state  # noqa: E402
 from saddleflow.models.uma_o3.nn.so2_layers import SO2_m_Conv  # noqa: E402
 from saddleflow.models.velocity_head import VelocityHead  # noqa: E402
 
@@ -29,14 +29,15 @@ SEP = "conv_layer_separation"
 class Model(torch.nn.Module):
     """The release layout (backbone. / velocity_head.) with the flag input, as in FM2."""
 
-    def __init__(self, pseudo_channels=0, pseudo_hidden_channels=None, seed=0, fairchem=False):
+    def __init__(self, pseudo_channels=0, pseudo_hidden_channels=None, seed=0, fairchem=False, pseudo_num_experts=None):
         super().__init__()
         torch.manual_seed(seed)
         if fairchem:
             raw = FairchemMoeBackbone(**BACKBONE, activation_checkpointing=False)
         else:
             raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=pseudo_channels,
-                                    pseudo_hidden_channels=pseudo_hidden_channels)
+                                    pseudo_hidden_channels=pseudo_hidden_channels,
+                                    pseudo_num_experts=pseudo_num_experts)
         self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_flag=True)
         self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3)
         self.eval()
@@ -79,7 +80,7 @@ def _randomise_writers(model):
             p.normal_(0, 0.05)
     for mod in model.modules():           # the zeroed writer blocks inside merged layers
         if isinstance(mod, SO2_m_Conv) and mod.pseudo_channels > 0:
-            for block in mod.blocks(_weight(mod.fc)).values():
+            for block in _fc_blocks(mod).values():
                 if block.abs().sum() == 0:
                     block.normal_(0, 0.05)
 
@@ -102,6 +103,23 @@ def test_loaded_model_is_stock_without_w2(stock, cp, hp):
     assert rel(v, v_ref) < 1e-4 and rel(emb["node_embedding"], emb_ref["node_embedding"]) < 1e-4
     assert emb["node_embedding_pseudo"].abs().max().item() == 0
     assert rel(v_stock, v_ref) > 1e-3              # W2 matters, so the comparison above can fail
+
+
+@pytest.mark.parametrize("k", [0, 3])
+def test_pseudo_experts_zero_start_is_stock_without_w2(stock, k):
+    """With pseudo experts of their own, the zero start still loads W1 into W1_oo (the stock experts) and zeroes the
+    writers, so the start is the stock model without W2."""
+    ref = copy.deepcopy(stock)
+    _zero_stock_w2(ref)
+    model = Model(8, 8, seed=1, pseudo_num_experts=k)
+    report = load_stock_state(model, stock.state_dict())
+    assert report["w2_dropped"] and report["zeroed_writers"]
+    at = _cell()
+    with torch.no_grad():
+        emb_ref, v_ref = ref(at)
+        emb, v = model(at)
+    assert rel(v, v_ref) < 1e-4 and rel(emb["node_embedding"], emb_ref["node_embedding"]) < 1e-4
+    assert emb["node_embedding_pseudo"].abs().max().item() == 0
 
 
 def test_norm_compensation_is_what_makes_it_exact(stock):
@@ -220,6 +238,11 @@ def test_separation_start_needs_full_pseudo_hidden_width(stock):
         load_stock_state(Model(8, 8, seed=1), stock.state_dict(), pseudo_start=SEP)
 
 
+def test_separation_start_needs_the_stock_experts(stock):
+    with pytest.raises(ValueError, match="pseudo_num_experts"):
+        load_stock_state(Model(8, 16, seed=1, pseudo_num_experts=4), stock.state_dict(), pseudo_start=SEP)
+
+
 def test_separation_start_is_equivariant(stock):
     model = Model(8, 16, seed=1)
     load_stock_state(model, stock.state_dict(), pseudo_start=SEP)
@@ -239,7 +262,7 @@ def test_separation_start_writers_train_from_the_first_step(stock):
 
 
 # ---------------------------------------------------------------- releases
-def _save_release(model, path, cp, hp, state=None):
+def _save_release(model, path, cp, hp, state=None, pseudo_num_experts=None):
     from safetensors.torch import save_file
 
     state = state if state is not None else {k: v.contiguous() for k, v in model.state_dict().items()
@@ -247,8 +270,10 @@ def _save_release(model, path, cp, hp, state=None):
     save_file(state, str(path / "model.safetensors"))
     backbone_cfg = {k: v for k, v in BACKBONE.items()
                     if k not in ("always_use_pbc", "otf_graph", "radius_pbc_version", "use_quaternion_wigner")}
-    cfg = {"backbone": {**backbone_cfg, "pseudo_channels": cp, "pseudo_hidden_channels": hp}, "film_blocks": [0, 1],
-           "head_depth": 3, "flag": True}
+    backbone_cfg = {**backbone_cfg, "pseudo_channels": cp, "pseudo_hidden_channels": hp}
+    if pseudo_num_experts is not None:
+        backbone_cfg["pseudo_num_experts"] = pseudo_num_experts
+    cfg = {"backbone": backbone_cfg, "film_blocks": [0, 1], "head_depth": 3, "flag": True}
     (path / "config.json").write_text(json.dumps(cfg))
     return state
 
@@ -266,6 +291,22 @@ def test_release_round_trip(stock, tmp_path):
     for k, v in loaded.state_dict().items():
         if not k.startswith("backbone.film."):
             assert torch.equal(v, state[k]), k
+
+
+@pytest.mark.parametrize("k", [0, 3])
+def test_pseudo_experts_release_round_trip(stock, tmp_path, k):
+    """A release with pseudo_num_experts in its backbone config loads through SaddleFlow.from_pretrained."""
+    from saddleflow.pretrained import SaddleFlow
+
+    model = Model(8, 8, seed=1, pseudo_num_experts=k)
+    load_stock_state(model, stock.state_dict())
+    _randomise_writers(model)
+    state = _save_release(model, tmp_path, 8, 8, pseudo_num_experts=k)
+    loaded = SaddleFlow.from_pretrained(str(tmp_path), device="cpu")
+    assert loaded.backbone.backbone.pseudo_num_experts == k
+    for key, v in loaded.state_dict().items():
+        if not key.startswith("backbone.film."):
+            assert torch.equal(v, state[key]), key
 
 
 def _to_split_layout(model, state):

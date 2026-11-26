@@ -20,6 +20,7 @@ from scipy.spatial.transform import Rotation  # noqa: E402
 from saddleflow.flow.matching import build_atomic_data  # noqa: E402
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone  # noqa: E402
 from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone  # noqa: E402
+from saddleflow.models.uma_o3.nn.pseudo_experts import ParityMOLE  # noqa: E402
 from saddleflow.models.uma_o3.nn.so2_layers import SO2_m_Conv  # noqa: E402
 from saddleflow.models.velocity_head import VelocityHead  # noqa: E402
 
@@ -72,11 +73,11 @@ def _parity_sign(lmax):
 
 
 class Model(torch.nn.Module):
-    def __init__(self, pseudo_channels, activation_checkpointing=True, seed=0):
+    def __init__(self, pseudo_channels, activation_checkpointing=True, seed=0, pseudo_num_experts=None):
         super().__init__()
         torch.manual_seed(seed)
         raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=activation_checkpointing,
-                                pseudo_channels=pseudo_channels)
+                                pseudo_channels=pseudo_channels, pseudo_num_experts=pseudo_num_experts)
         self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_force=False)
         self.head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3)
         _randomise_zero_params(self)
@@ -290,3 +291,121 @@ def test_fused_parity_copies_match_eager(monkeypatch):
     assert g.keys() == g_ref.keys()
     worst = max((rel(g[n], g_ref[n]), n) for n in g if g_ref[n].norm() > 0)
     assert worst[0] < 1e-4, worst
+
+
+# ---------------------------------------------------------------- pseudo experts (pseudo_num_experts)
+# The test backbone has num_experts = 2; 0, 1 and 3 pseudo experts cover a shared weight, fewer and more experts.
+PSEUDO_EXPERTS = [0, 1, 3]
+
+
+def _parity_moles(m):
+    return [mod for mod in m.modules() if isinstance(mod, ParityMOLE)]
+
+
+@pytest.mark.parametrize("k", PSEUDO_EXPERTS)
+def test_pseudo_experts_layers(k):
+    raw = Model(PSEUDO, pseudo_num_experts=k).raw
+    assert (raw.routing_mlp_pseudo is None) == (k == 0)
+    if k:
+        assert raw.routing_mlp_pseudo[-2].out_features == k
+    for block in raw.blocks:
+        for conv in (block.edge_wise.so2_conv_1, block.edge_wise.so2_conv_2):
+            assert isinstance(conv.fc_m0, MOLE) and conv.fc_m0.weights.shape[0] == BACKBONE["num_experts"]
+            if k:
+                assert isinstance(conv.fc_m0_p, MOLE) and conv.fc_m0_p.weights.shape[0] == k
+                assert conv.fc_m0_p.global_mole_tensors is raw.global_mole_tensors_pseudo
+            else:
+                assert type(conv.fc_m0_p) is torch.nn.Linear and conv.fc_m0_p.bias is None
+            for c in conv.so2_m_conv:
+                b = c.fc.blocks()
+                L, cc, cp, h, hp = c.num_coefficients, c.sphere_channels, c.pseudo_channels, \
+                    c.m_output_channels, c.m_output_pseudo_channels
+                lead = (k,) if k else ()
+                assert b["W1_oo"].shape == (BACKBONE["num_experts"], L, h, L, cc)
+                assert b["W2_po"].shape == (*lead, L, h, L, cp) and b["W2_op"].shape == (*lead, L, hp, L, cc)
+                assert b["neg_W1_pp"].shape == (*lead, L, hp, L, cp)
+
+
+def test_pseudo_experts_set_the_pseudo_parameter_count():
+    """The pseudo blocks have k experts' worth of parameters (one for k = 0) and W1_oo the backbone's."""
+    per_expert = sum(getattr(f, kind).numel() for f in _parity_moles(Model(PSEUDO, pseudo_num_experts=0))
+                     for kind in PSEUDO_BLOCKS)
+    for k in (1, 3):
+        fcs = _parity_moles(Model(PSEUDO, pseudo_num_experts=k))
+        assert sum(getattr(f, kind).numel() for f in fcs for kind in PSEUDO_BLOCKS) == k * per_expert
+
+
+def test_pseudo_experts_off_without_pseudo_channels():
+    with pytest.raises(ValueError, match="pseudo channels"):
+        Model(0, pseudo_num_experts=2)
+
+
+@torch.no_grad()
+def test_pseudo_experts_assemble_the_merged_layer():
+    """With as many pseudo experts as ordinary ones, the same weights and a copy of the router, the model with pseudo
+    experts is the default model: the blocks are assembled into the merged layout in the right places."""
+    ref = Model(PSEUDO)
+    m = Model(PSEUDO, pseudo_num_experts=BACKBONE["num_experts"], seed=1)
+    state = ref.state_dict()
+    m.load_state_dict({k: v for k, v in state.items() if k in m.state_dict()
+                       and m.state_dict()[k].shape == v.shape}, strict=False)
+    m.raw.routing_mlp_pseudo.load_state_dict(ref.raw.routing_mlp.state_dict())
+    old = dict(ref.named_modules())
+    for name, mod in m.named_modules():
+        if isinstance(mod, SO2_m_Conv) and isinstance(mod.fc, ParityMOLE):
+            for kind, block in old[name].blocks(old[name].fc.weights).items():
+                getattr(mod.fc, kind).copy_(block)
+    at = _cell()
+    emb_ref, v_ref = ref(at)
+    emb, v = m(at)
+    assert rel(v, v_ref) < 1e-5 and rel(emb["node_embedding_pseudo"], emb_ref["node_embedding_pseudo"]) < 1e-5
+
+
+@pytest.fixture(scope="module", params=[(k, ac) for k in (0, 3) for ac in (True, False)],
+                ids=[f"{k}-experts-{'checkpointing' if ac else 'no-checkpointing'}" for k in (0, 3) for ac in (True, False)])
+def expert_model(request):
+    k, ac = request.param
+    return Model(PSEUDO, activation_checkpointing=ac, pseudo_num_experts=k)
+
+
+def test_pseudo_experts_are_equivariant(expert_model):
+    # pseudo features present (smaller than in test_pseudo_features_are_used at init: the softmax mixes 3 random
+    # experts, which averages them down), so that the inversion test below checks them
+    with torch.no_grad():
+        emb, _ = expert_model(_cell())
+    assert emb["node_embedding_pseudo"].norm() > 1e-3 * emb["node_embedding"].norm()
+    test_rotation(expert_model)
+    test_inversion(expert_model)
+    test_mirror(expert_model)
+
+
+@pytest.mark.parametrize("k", [0, 3])
+def test_pseudo_experts_merge(k):
+    """merge_MOLE_model folds the ordinary and the pseudo experts, each with its own router."""
+    m = Model(PSEUDO, pseudo_num_experts=k)
+    at = _cell()
+    with torch.no_grad():
+        ref = m.raw(_batch(at))
+        merged = m.raw.merge_MOLE_model(_batch(at)).eval()
+        out = merged(_batch(at))
+    assert not [mod for mod in merged.modules() if isinstance(mod, (MOLE, ParityMOLE))]
+    for key in ("node_embedding", "node_embedding_pseudo"):
+        assert rel(out[key], ref[key]) < 1e-5
+
+
+def test_pseudo_experts_train():
+    """One backward: the pseudo router and the pseudo blocks of every merged layer past block 0's readers get a
+    gradient, and so does W1_oo."""
+    m = Model(PSEUDO, pseudo_num_experts=3).train()
+    m.raw.eval()
+    emb, v = m(_cell())
+    g = torch.Generator().manual_seed(1)
+    loss = (v * torch.randn(v.shape, generator=g)).sum() \
+        + (emb["node_embedding_pseudo"] * torch.randn(emb["node_embedding_pseudo"].shape, generator=g)).sum()
+    loss.backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in m.raw.routing_mlp_pseudo.parameters())
+    for name, mod in m.named_modules():
+        if isinstance(mod, ParityMOLE):
+            assert mod.W1_oo.grad.abs().sum() > 0 and mod.W2_op.grad.abs().sum() > 0, name
+            if "blocks.1." in name:
+                assert mod.W2_po.grad.abs().sum() > 0 and mod.neg_W1_pp.grad.abs().sum() > 0, name

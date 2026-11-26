@@ -136,6 +136,9 @@ def replace_linear_with_shared_linear(
 def replace_MOLE_with_linear(
     existing_mole_module: MOLE,
 ):
+    # parity: a pseudo weight shared by all systems (pseudo_num_experts = 0) is already a Linear
+    if isinstance(existing_mole_module, nn.Linear):
+        return existing_mole_module
     return existing_mole_module.merged_linear_layer()
 
 

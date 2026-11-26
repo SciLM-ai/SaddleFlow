@@ -29,6 +29,7 @@ import torch.nn as nn
 from ..time_film import TimeFiLM
 from .escn_md_block import Edgewise, SpectralAtomwise, eSCNMD_Block
 from .nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2
+from .nn.pseudo_experts import ParityMOLE
 from .nn.so2_layers import SO2_Convolution, SO2_m_Conv
 
 PSEUDO_STARTS = ("zero", "conv_layer_separation")
@@ -42,6 +43,13 @@ def _weight(layer: nn.Module) -> torch.Tensor:
 def _rows(t: torch.Tensor, start: int, length: int) -> torch.Tensor:
     """Output rows of a weight ((..., out, in)) or of a bias ((out,))."""
     return t.narrow(t.dim() - 2 if t.dim() >= 2 else 0, start, length)
+
+
+def _fc_blocks(m_conv: SO2_m_Conv) -> dict[str, torch.Tensor]:
+    """The four blocks of a merged m > 0 weight, whether one tensor (MOLE or Linear) or pseudo experts (ParityMOLE)."""
+    if isinstance(m_conv.fc, ParityMOLE):
+        return m_conv.fc.blocks()
+    return m_conv.blocks(_weight(m_conv.fc))
 
 
 def _gate_rows(lmax: int, c: int, cp: int) -> list[tuple[int, int, int]]:
@@ -74,7 +82,7 @@ def zero_pseudo_writers(module: nn.Module, pseudo_start: str = "zero") -> list[s
         if not isinstance(block, eSCNMD_Block) or getattr(block, "pseudo_channels", 0) == 0:
             continue
         for i, m_conv in enumerate(block.edge_wise.so2_conv_2.so2_m_conv):
-            b = m_conv.blocks(_weight(m_conv.fc))
+            b = _fc_blocks(m_conv)
             for kind in kinds:
                 b[kind].zero_()
                 zeroed.append(f"{name}.edge_wise.so2_conv_2.so2_m_conv.{i}.fc[{kind}]")
@@ -103,6 +111,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
     target = model.state_dict(keep_vars=True)      # every name of every saved tensor (shared ones repeat)
     report = {"copied": [], "ordinary_rows": [], "w2_dropped": [], "w2_moved": [], "new": [], "zeroed_writers": []}
     done: set[int] = set()             # id() of target tensors already written (shared tensors have several names)
+    consumed: set[str] = set()         # stock keys used under another name (W1 of a ParityMOLE)
     partial: set[int] = set()          # id() of target tensors only partly written (the rest keeps its init)
 
     def stock_tensor(key, like):
@@ -122,6 +131,10 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
     for mod in model.modules():
         if isinstance(mod, Edgewise) and getattr(mod.so2_conv_1, "pseudo_channels", 0) > 0:
             conv_role[id(mod.so2_conv_1)], conv_role[id(mod.so2_conv_2)] = 1, 2
+            if separated and any(isinstance(m.fc, ParityMOLE) for c in (mod.so2_conv_1, mod.so2_conv_2)
+                                 for m in c.so2_m_conv):
+                raise ValueError("pseudo_start='conv_layer_separation' moves the stock W2 experts into the pseudo "
+                                 "blocks, which needs them to share the stock experts (pseudo_num_experts None)")
             if separated and mod.so2_conv_1.m_output_pseudo_channels != mod.so2_conv_1.m_output_channels:
                 raise ValueError(f"pseudo_start='conv_layer_separation' needs pseudo_hidden_channels = hidden_channels"
                                  f" ({mod.so2_conv_1.m_output_channels}), got "
@@ -136,6 +149,15 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
             h, hp = mod.m_output_channels, mod.m_output_pseudo_channels
             # m > 0: W1 -> W1_oo; W2 dropped, or moved into W2_op (conv1) / W2_po (conv2)
             for i, m_conv in enumerate(mod.so2_m_conv):
+                if isinstance(m_conv.fc, ParityMOLE):       # pseudo experts: only W1_oo has the stock experts
+                    key = f"{pre}so2_m_conv.{i}.fc.weights"
+                    dst = m_conv.fc.W1_oo
+                    w1, _ = _stock_w1_w2(m_conv, stock_tensor(key, dst))
+                    dst.copy_(w1)
+                    done.add(id(dst))
+                    consumed.add(key)
+                    report["w2_dropped"].append(key)
+                    continue
                 for suffix in ("weights", "weight"):
                     key = f"{pre}so2_m_conv.{i}.fc.{suffix}"
                     if key not in target:
@@ -207,7 +229,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
     for key, dst in target.items():
         if id(dst) not in done or id(dst) in partial:
             report["new"].append(key)
-    unused = [k for k in stock if k not in target or id(target[k]) not in done]
+    unused = [k for k in stock if k not in consumed and (k not in target or id(target[k]) not in done)]
     if unused:
         raise KeyError(f"stock tensors with no place in the new model: {unused[:5]} ({len(unused)} in all)")
     if zero_writers:

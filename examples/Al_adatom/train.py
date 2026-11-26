@@ -22,7 +22,9 @@ With --pseudo-channels the backbone is the mirror-equivariant UMA copy with pseu
 which that design forbids, is dropped (--pseudo-start zero: the start is FM2 without W2) or routed through the hidden
 pseudo channels (--pseudo-start conv_layer_separation: the start is FM2 with conv-layer separation; needs
 --pseudo-hidden-channels 128). The other pseudo weights start random, except the ones that write pseudo features into
-the per-atom channels, which start at zero (saddleflow.models.uma_o3.from_stock).
+the per-atom channels, which start at zero (saddleflow.models.uma_o3.from_stock). --pseudo-num-experts gives the
+pseudo weights experts of their own (0: one shared weight; K: K experts with their own router), independent of FM2's
+32 (saddleflow.models.uma_o3.nn.pseudo_experts); the default keeps them in FM2's experts.
 """
 
 import argparse
@@ -67,6 +69,9 @@ def parse_args():
     p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation"), default="zero",
                    help="where FM2's W2 goes: dropped (zero) or into the hidden pseudo channels, so that the start is "
                         "FM2 with conv-layer separation (needs --pseudo-hidden-channels equal to FM2's 128)")
+    p.add_argument("--pseudo-num-experts", type=int, default=None,
+                   help="experts of the weights that touch a pseudo channel: 0 one shared weight, K > 0 K experts with "
+                        "their own router; default: the same experts as the ordinary weights (FM2's 32)")
     p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
                    help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly FM2 "
                         "without W2 (the norms' RMS runs over both kinds of channels)")
@@ -98,11 +103,15 @@ def main():
     pseudo = args.pseudo_channels > 0
     if pseudo and args.conv_layer_separation:
         raise SystemExit("--pseudo-channels and --conv-layer-separation are two ways to the same symmetry; use one")
+    if args.pseudo_num_experts is not None and not pseudo:
+        raise SystemExit("--pseudo-num-experts needs --pseudo-channels")
     if pseudo:
         from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
 
         release_cfg["backbone"] = {**release_cfg["backbone"], "pseudo_channels": args.pseudo_channels,
                                    "pseudo_hidden_channels": args.pseudo_hidden_channels or args.pseudo_channels}
+        if args.pseudo_num_experts is not None:
+            release_cfg["backbone"]["pseudo_num_experts"] = args.pseudo_num_experts
         # FM2's backbone settings as training saw them; the weights are loaded below (load_stock_state)
         raw = O3Backbone(**{**release_cfg["backbone"], **_INFERENCE_OVERRIDES}).to(args.device)
         for prm in raw.parameters():
@@ -140,7 +149,9 @@ def main():
         report = load_stock_state(loss_module, load_file(str(init / "model.safetensors")),
                                   pseudo_start=args.pseudo_start, norm_compensation=args.pseudo_norm_compensation)
         print(f"[train] uma_o3: pseudo {args.pseudo_channels}, pseudo hidden "
-              f"{release_cfg['backbone']['pseudo_hidden_channels']}, start {args.pseudo_start}; from {init}: "
+              f"{release_cfg['backbone']['pseudo_hidden_channels']}, pseudo experts "
+              f"{'shared with the ordinary weights' if args.pseudo_num_experts is None else args.pseudo_num_experts}, "
+              f"start {args.pseudo_start}; from {init}: "
               + ", ".join(f"{len(v)} {k}" for k, v in report.items()))
         print(f"[train] new tensors left at their init: {[k for k in report['new'] if 'backbone.backbone.' not in k]} "
               f"and {sum('backbone.backbone.' in k for k in report['new'])} pseudo tensors of the backbone")
@@ -156,6 +167,7 @@ def main():
                                  "pseudo_channels": args.pseudo_channels,
                                  "pseudo_hidden_channels": args.pseudo_hidden_channels,
                                  "pseudo_start": args.pseudo_start if pseudo else None,
+                                 "pseudo_num_experts": args.pseudo_num_experts,
                                  "pseudo_norm_compensation": args.pseudo_norm_compensation})
     train(loss_module, dataset, cfg, param_groups=param_groups)
     if args.bench_output or args.profile_output:

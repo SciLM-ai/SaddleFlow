@@ -1,5 +1,5 @@
 # Ported over from fairchem's UMA: https://github.com/facebookresearch/fairchem/blob/fairchem_core-2.21.0/src/fairchem/core/models/uma/escn_moe.py
-# Copied verbatim from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). fairchem is MIT-licensed; see LICENSE in this directory.
+# Copied from release fairchem_core-2.21.0 (commit f47a0a6f0f594ea051b70091304864242df933e1). Modified for parity (pseudo experts; see git history). fairchem is MIT-licensed; see LICENSE in this directory.
 
 """
 Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -25,6 +25,7 @@ from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import conditional_grad
 from fairchem.core.models.base import HeadInterface
 from saddleflow.models.uma_o3.escn_md import eSCNMDBackbone, resolve_dataset_mapping
+from saddleflow.models.uma_o3.nn.pseudo_experts import convert_pseudo_experts
 from saddleflow.models.uma_o3.nn.so2_layers import match_split_init_
 from fairchem.core.models.uma.nn.mole import (
     MOLE,
@@ -69,8 +70,12 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
         moe_single: bool = False,
         moe_type: str = "so2",
         model_version: float = 1.0,
+        pseudo_num_experts: int | None = None,
         **kwargs,
     ):
+        """Parity: pseudo_num_experts sets the experts of the weights that touch a pseudo channel (None: the same
+        num_experts experts as the ordinary weights; 0: one shared weight; K > 0: K experts with their own router;
+        saddleflow.models.uma_o3.nn.pseudo_experts)."""
         super().__init__(**kwargs)
         self.parent_kwargs = kwargs
         self.num_experts = num_experts
@@ -90,6 +95,11 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
                 mole_type=moe_type,
             )
             match_split_init_(self, mole=True)
+        self.pseudo_num_experts = pseudo_num_experts
+        if pseudo_num_experts is not None:
+            if self.pseudo_channels == 0:
+                raise ValueError("pseudo_num_experts needs pseudo channels (pseudo_channels > 0)")
+            convert_pseudo_experts(self, pseudo_num_experts)
 
     def merge_MOLE_model(self, data):
         if self.num_experts == 0:
@@ -113,6 +123,7 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
 
         # drop moe parameters from merged model
         self.routing_mlp = None
+        self.routing_mlp_pseudo = None
         self.composition_embedding = None
         self.num_experts = 0
 
@@ -156,16 +167,24 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
                 embeddings.append(composition.unsqueeze(0))
             embeddings.append(csd_mixed_emb[None])
 
-            expert_mixing_coefficients_before_norm = self.routing_mlp(
+            routing_input = (
                 torch.vstack(embeddings)
                 .transpose(0, 1)
                 .reshape(csd_mixed_emb.shape[0], -1)
             )
+            expert_mixing_coefficients_before_norm = self.routing_mlp(routing_input)
             self.global_mole_tensors.expert_mixing_coefficients = (
                 self.mole_expert_coefficient_norm(
                     self.mole_dropout(expert_mixing_coefficients_before_norm)
                 )
             )
+            # parity: the pseudo experts' own router, on the same inputs
+            if getattr(self, "routing_mlp_pseudo", None) is not None:
+                self.global_mole_tensors_pseudo.expert_mixing_coefficients = (
+                    self.mole_expert_coefficient_norm(
+                        self.mole_dropout(self.routing_mlp_pseudo(routing_input))
+                    )
+                )
 
     def set_MOLE_sizes(self, nsystems, batch_full, edge_index):
         if self.num_experts == 0:
@@ -184,6 +203,8 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
             ).scatter_(0, batch_full[edge_index[1]], 1, reduce="add")
 
             self.global_mole_tensors.mole_sizes = mole_sizes.cpu()
+            if getattr(self, "global_mole_tensors_pseudo", None) is not None:
+                self.global_mole_tensors_pseudo.mole_sizes = self.global_mole_tensors.mole_sizes
 
     def log_MOLE_stats(self):
         if not self.training or self.num_experts == 0:
