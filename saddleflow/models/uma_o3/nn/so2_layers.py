@@ -25,15 +25,34 @@ if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping
 
 
+def _fuse_selected(name: str) -> bool:
+    """SADDLEFLOW_FUSE_PARITY: 1 (default) compiles every fused_on_cuda function, 0 none, and a comma-separated list
+    of names only those (gather_parity_message, parity_conv_inputs, parity_conv_output)."""
+    value = os.environ.get("SADDLEFLOW_FUSE_PARITY", "1").strip()
+    if value in ("0", "1"):
+        return value == "1"
+    names = {v.strip() for v in value.split(",") if v.strip()}
+    unknown = names - FUSED_NAMES
+    if unknown:
+        raise ValueError(f"SADDLEFLOW_FUSE_PARITY: unknown names {sorted(unknown)}; expected {sorted(FUSED_NAMES)}")
+    return name in names
+
+
+FUSED_NAMES: set[str] = set()
+
+
 def fused_on_cuda(fn):
     """`fn` run through torch.compile when its first argument is a CUDA tensor, and eagerly otherwise. Used for the
     copies around the parity matmuls (gathers, splits, the radial product, the quarter-turn, concatenations): each is
     cheap in arithmetic but writes a whole edge tensor, and compiled they fuse into a few kernels. Set
-    SADDLEFLOW_FUSE_PARITY=0 to run them eagerly everywhere."""
+    SADDLEFLOW_FUSE_PARITY=0 to run them eagerly everywhere, or to a comma-separated list of names (the function's
+    name without its leading underscore) to compile only those."""
     compiled = torch.compile(fn)  # compiles on its first call
+    name = fn.__name__.lstrip("_")
+    FUSED_NAMES.add(name)
 
     def run(*args):
-        if args[0].is_cuda and os.environ.get("SADDLEFLOW_FUSE_PARITY", "1") != "0":
+        if args[0].is_cuda and _fuse_selected(name):
             return compiled(*args)
         return fn(*args)
 

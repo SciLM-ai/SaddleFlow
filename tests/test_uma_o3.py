@@ -409,3 +409,18 @@ def test_pseudo_experts_train():
             assert mod.W1_oo.grad.abs().sum() > 0 and mod.W2_op.grad.abs().sum() > 0, name
             if "blocks.1." in name:
                 assert mod.W2_po.grad.abs().sum() > 0 and mod.neg_W1_pp.grad.abs().sum() > 0, name
+
+
+def test_fuse_parity_selects_functions(monkeypatch):
+    """SADDLEFLOW_FUSE_PARITY: 1 all, 0 none, or a list of the compiled functions' names; unknown names fail."""
+    from saddleflow.models.uma_o3.nn import so2_layers
+
+    names = so2_layers.FUSED_NAMES
+    assert names == {"gather_parity_message", "parity_conv_inputs", "parity_conv_output"}
+    for value, want in (("1", names), ("0", set()), ("parity_conv_output", {"parity_conv_output"}),
+                        (" gather_parity_message , parity_conv_inputs", {"gather_parity_message", "parity_conv_inputs"})):
+        monkeypatch.setenv("SADDLEFLOW_FUSE_PARITY", value)
+        assert {n for n in names if so2_layers._fuse_selected(n)} == want, value
+    monkeypatch.setenv("SADDLEFLOW_FUSE_PARITY", "conv_output")
+    with pytest.raises(ValueError, match="unknown"):
+        so2_layers._fuse_selected("parity_conv_output")
