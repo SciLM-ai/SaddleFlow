@@ -10,8 +10,9 @@
 #                         mirror-commuting part, so the model is mirror-equivariant; same weights, no new parameters.
 #                         train_conv_separation.sh
 #     fm_o3               the uma_o3 backbone with pseudo (mirror-odd) channels (train.py --pseudo-channels): FM2's
-#                         weights in the ordinary channels, FM2's W2 dropped (PSEUDO_START zero) or routed through the
-#                         hidden pseudo channels (conv_layer_separation), the pseudo channels starting at zero.
+#                         weights in the ordinary channels, FM2's W2 routed through the hidden pseudo channels
+#                         (PSEUDO_START conv_layer_separation, the default) or dropped (zero), the pseudo channels
+#                         starting at zero.
 #                         train_o3.sh
 #
 # usage:  OUT=<output dir> [PY=python] [GPUS_PER_NODE=1] [MODEL=fm2|fm_conv_separation|fm_o3] [INIT=<release dir>] \
@@ -21,9 +22,11 @@
 #                terms and log in)
 #   MAX_STEPS    stop after N optimizer steps instead of one epoch (warmup, cosine horizon and EMA window follow it)
 #   EXTRA_ARGS   more train.py arguments, appended last (a repeated option takes the last value)
-#   fm_o3 only:  PSEUDO_CHANNELS (64), PSEUDO_HIDDEN_CHANNELS (64), PSEUDO_START (zero | conv_layer_separation, which
-#                needs PSEUDO_HIDDEN_CHANNELS=128), PSEUDO_NUM_EXPERTS (unset: the ordinary weights' 32 experts; 0 one
-#                shared weight; K their own K experts and router). 64/64 from zero is the Al pseudo64 arm.
+#   fm_o3 only:  PSEUDO_CHANNELS (32), PSEUDO_HIDDEN_CHANNELS (128), PSEUDO_START (conv_layer_separation, which needs
+#                PSEUDO_HIDDEN_CHANNELS=128 and the ordinary experts, so the start is FM2 with conv-layer separation |
+#                zero, FM2 without W2), PSEUDO_NUM_EXPERTS (unset: the ordinary weights' 32 experts; 0 one shared
+#                weight; K their own K experts and router; needs PSEUDO_START=zero). 64/64 from zero is the Al pseudo64
+#                arm and 16/128 from conv_layer_separation the Al pseudo16_from_separation arm.
 # Data: the MaterialsSaddles v2 release under $MATERIALSSADDLES_ROOT (examples/MaterialsSaddles/data_prep.py).
 # Export a checkpoint for SaddleFlow.from_pretrained with examples/MaterialsSaddles/export_pretrained.py.
 set -euo pipefail
@@ -39,8 +42,8 @@ FM2_REVISION=1d364ab8fc4de2d1d302ca892297df6567d3d90e   # SciLM/SaddleFlow fm2: 
 case "$MODEL" in
   fm2)                MODEL_ARGS=""; INIT=${INIT:-${FM1:-}}; REVISION=$FM1_REVISION ;;
   fm_conv_separation) MODEL_ARGS="--conv-layer-separation"; REVISION=$FM2_REVISION ;;
-  fm_o3)              MODEL_ARGS="--pseudo-channels ${PSEUDO_CHANNELS:-64} --pseudo-hidden-channels ${PSEUDO_HIDDEN_CHANNELS:-64}"
-                      MODEL_ARGS+=" --pseudo-start ${PSEUDO_START:-zero}"
+  fm_o3)              MODEL_ARGS="--pseudo-channels ${PSEUDO_CHANNELS:-32} --pseudo-hidden-channels ${PSEUDO_HIDDEN_CHANNELS:-128}"
+                      MODEL_ARGS+=" --pseudo-start ${PSEUDO_START:-conv_layer_separation}"
                       if [ -n "${PSEUDO_NUM_EXPERTS:-}" ]; then MODEL_ARGS+=" --pseudo-num-experts $PSEUDO_NUM_EXPERTS"; fi
                       REVISION=$FM2_REVISION ;;
   *) echo "MODEL must be fm2, fm_conv_separation or fm_o3, not $MODEL"; exit 1 ;;
