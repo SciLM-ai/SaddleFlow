@@ -129,7 +129,20 @@ def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> 
     # shape was recorded there).
     _shape = (extras.get("backbone_shape") if isinstance(extras, dict) else None) \
              or os.environ.get("SF_BACKBONE_SHAPE")
-    if _shape:
+    o3_cfg = extras.get("o3_backbone") if isinstance(extras, dict) else None
+    if o3_cfg:
+        # a uma_o3 backbone (train.py --pseudo-channels), frozen and unfrozen as train.py did it, so that the trainable
+        # tensors (and with them the EMA order) match the run's
+        from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
+        from saddleflow.pretrained import _INFERENCE_OVERRIDES
+        raw_backbone = O3Backbone(**{**o3_cfg, **_INFERENCE_OVERRIDES}).to(device)
+        for p in raw_backbone.parameters():
+            p.requires_grad_(False)
+        raw_backbone.eval()
+        if unfreeze_last:
+            for p in raw_backbone.blocks[-1].parameters():
+                p.requires_grad_(True)
+    elif _shape:
         from saddleflow.utils.backbone import build_uma_backbone_custom
         _dl = os.environ.get("SF_BACKBONE_DATASETS", "oc22").split(",")
         raw_backbone = build_uma_backbone_custom(_shape, dataset_list=_dl, device=device)
@@ -166,6 +179,9 @@ def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> 
         for bi in range(len(raw_backbone.blocks)):
             for p in raw_backbone.blocks[bi].parameters():
                 p.requires_grad_(True)
+    if o3_cfg:
+        from saddleflow.models.uma_o3.from_stock import unfreeze_pseudo_router
+        unfreeze_pseudo_router(raw_backbone)
     sc, lmax = raw_backbone.sphere_channels, raw_backbone.lmax
 
     backbone = TimeFiLMBackbone(

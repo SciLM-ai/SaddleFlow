@@ -359,3 +359,26 @@ def test_split_layout_release_loads(stock, tmp_path):
     for k, v in loaded.state_dict().items():
         if not k.startswith("backbone.film."):
             assert torch.equal(v, state[k]), k
+
+
+# ---------------------------------------------------------------- the trainable set of the training scripts
+def test_settings_and_pseudo_router_trainable():
+    """o3_backbone_config adds the pseudo settings to a stock one; unfreeze_pseudo_router makes the pseudo experts' own
+    router (new, random, outside the blocks, which are all the training scripts unfreeze) trainable, and is a no-op
+    when the pseudo weights share the ordinary experts or have one shared weight (no router)."""
+    from saddleflow.models.uma_o3.from_stock import o3_backbone_config, unfreeze_pseudo_router
+
+    cfg = o3_backbone_config(BACKBONE, 8)
+    assert cfg["pseudo_channels"] == 8 and cfg["pseudo_hidden_channels"] == 8 and "pseudo_num_experts" not in cfg
+    assert o3_backbone_config(BACKBONE, 8, 4, 2)["pseudo_num_experts"] == 2
+    with pytest.raises(ValueError):
+        o3_backbone_config(BACKBONE, 0)
+    for k, has_router in ((None, False), (0, False), (2, True)):
+        raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=8, pseudo_num_experts=k)
+        for p in raw.parameters():
+            p.requires_grad_(False)
+        names = unfreeze_pseudo_router(raw)
+        assert bool(names) == has_router
+        if has_router:
+            assert all(p.requires_grad for p in raw.routing_mlp_pseudo.parameters())
+            assert not any(p.requires_grad for n, p in raw.named_parameters() if not n.startswith("routing_mlp_pseudo"))

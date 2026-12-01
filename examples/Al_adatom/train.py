@@ -153,6 +153,9 @@ def main():
     for blk in raw.blocks:
         for prm in blk.parameters():
             prm.requires_grad_(True)
+    if pseudo:      # the pseudo experts' own router (--pseudo-num-experts K > 0) is new and outside the blocks
+        from saddleflow.models.uma_o3.from_stock import unfreeze_pseudo_router
+        unfreeze_pseudo_router(raw)
     backbone = TimeFiLMBackbone(raw, inject_block_indices=release_cfg["film_blocks"], inject_flag=True,
                                 inject_hint=soft, conv_layer_separation=args.conv_layer_separation).to(args.device)
     print(f"[train] mode={check_mode(backbone, args.conv_layer_separation)}")

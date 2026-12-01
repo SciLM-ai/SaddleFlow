@@ -445,6 +445,24 @@ def parse_args():
                         "edge message keeps only its mirror-commuting part: mirror-equivariant by construction, no new "
                         "parameters (saddleflow.models.conv_layer_separation; built by TimeFiLMBackbone, needs "
                         "--early-time-film). Excludes --parity-even")
+    p.add_argument("--pseudo-channels", type=int, default=0,
+                   help="uma_o3 backbone (saddleflow.models.uma_o3): this many pseudo (mirror-odd) channels next to "
+                        "the ordinary ones; 0 = the stock UMA backbone. Needs --init-weights with a release directory "
+                        "(config.json + model.safetensors, e.g. FM1 or FM2): its backbone settings build the model "
+                        "(also when resuming) and, on a fresh start, its weights go into the ordinary channels "
+                        "(saddleflow.models.uma_o3.from_stock). Excludes --conv-layer-separation and --parity-even")
+    p.add_argument("--pseudo-hidden-channels", type=int, default=None,
+                   help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
+    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation"), default="zero",
+                   help="where the stock W2 goes: dropped (zero: the start is the stock model without W2) or into the "
+                        "hidden pseudo channels (the start is the stock model with conv-layer separation; needs "
+                        "--pseudo-hidden-channels equal to the hidden width, 128 for UMA-M)")
+    p.add_argument("--pseudo-num-experts", type=int, default=None,
+                   help="experts of the weights that touch a pseudo channel: 0 one shared weight, K > 0 K experts with "
+                        "their own router (trained); default: the same experts as the ordinary weights")
+    p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
+                   help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly the stock "
+                        "model (the norms' RMS runs over both kinds of channels)")
     p.add_argument("--align-com", action="store_true",
                    help="systems without fixed atoms: remove the saddle's and partner's rigid drift from the start")
 
@@ -717,7 +735,45 @@ def main():
     print(f"[train] delta_endpoint_channels={args.delta_endpoint_channels}  "
           f"force_field_channels={args.force_field_channels}")
 
-    if args.backbone_shape:
+    pseudo = args.pseudo_channels > 0
+    o3_cfg = None
+    if args.pseudo_num_experts is not None and not pseudo:
+        raise SystemExit("--pseudo-num-experts needs --pseudo-channels")
+    if pseudo:
+        for _flag, _on in (("--conv-layer-separation", args.conv_layer_separation),
+                           ("--parity-even", args.parity_even), ("--backbone-shape", bool(args.backbone_shape)),
+                           ("--random-init", args.random_init), ("--truncate-blocks", bool(args.truncate_blocks)),
+                           ("--inject-force", args.inject_force), ("--no-early-time-film", not args.early_time_film)):
+            if _on:
+                raise SystemExit(f"--pseudo-channels does not combine with {_flag}")
+        if not args.unfreeze_uma_all:
+            raise SystemExit("--pseudo-channels needs --unfreeze-uma-all: the pseudo weights of a frozen block never train")
+        _init = Path(args.init_weights) if args.init_weights else None
+        if _init is None or not (_init / "config.json").is_file() or not (_init / "model.safetensors").is_file():
+            raise SystemExit("--pseudo-channels needs --init-weights <release directory with config.json and "
+                             "model.safetensors> (e.g. FM1 or FM2): its backbone settings build the uma_o3 backbone, "
+                             "also when resuming")
+        _init_cfg = json.loads((_init / "config.json").read_text())
+        if _init_cfg.get("backbone_name") != args.backbone:
+            raise SystemExit(f"--init-weights is a {_init_cfg.get('backbone_name')} model, --backbone {args.backbone}")
+        from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
+        from saddleflow.models.uma_o3.from_stock import o3_backbone_config
+        from saddleflow.pretrained import _INFERENCE_OVERRIDES
+        o3_cfg = o3_backbone_config(_init_cfg["backbone"], args.pseudo_channels, args.pseudo_hidden_channels,
+                                    args.pseudo_num_experts)
+        # the settings the stock backbone gets from fairchem's inference path (load_uma_backbone), as in the Al
+        # fine-tune and SaddleFlow.from_pretrained
+        raw_backbone = O3Backbone(**{**o3_cfg, **_INFERENCE_OVERRIDES}).to(args.device)
+        for _p in raw_backbone.parameters():
+            _p.requires_grad_(False)
+        raw_backbone.eval()
+        if args.unfreeze_uma_last:
+            for _p in raw_backbone.blocks[-1].parameters():
+                _p.requires_grad_(True)
+        print(f"[train] uma_o3 backbone: {args.backbone} settings from {_init}, pseudo {o3_cfg['pseudo_channels']}, "
+              f"pseudo hidden {o3_cfg['pseudo_hidden_channels']}, pseudo experts "
+              f"{'shared with the ordinary weights' if args.pseudo_num_experts is None else args.pseudo_num_experts}")
+    elif args.backbone_shape:
         from saddleflow.utils.backbone import build_uma_backbone_custom
         _dl = sorted({(args.task_name_map or {}).get(x, x) for x in (args.subsets or ["oc22"])}) \
             if isinstance(getattr(args, "task_name_map", None), dict) else None
@@ -765,6 +821,12 @@ def main():
                 p.requires_grad_(True)
         print(f"[train] v7-5: --unfreeze-uma-all → all {n_blocks} backbone "
               f"blocks unfrozen (LR controlled by --uma-lr={args.uma_lr})")
+    if pseudo:
+        # the pseudo experts' own router (--pseudo-num-experts K > 0) is new and outside the blocks
+        from saddleflow.models.uma_o3.from_stock import unfreeze_pseudo_router
+        _router = unfreeze_pseudo_router(raw_backbone)
+        if _router:
+            print(f"[train] uma_o3: pseudo router trainable ({len(_router)} tensors)")
     sc, lmax = raw_backbone.sphere_channels, raw_backbone.lmax
 
     if args.conv_layer_separation and args.parity_even:
@@ -969,6 +1031,32 @@ def main():
              "params": [p for p in raw_backbone.parameters() if p.requires_grad],
              "lr": args.uma_lr},
         ]
+        # Every trainable tensor must be in a group: one left out is still in the EMA but never stepped.
+        _grouped = {id(p) for g in param_groups for p in g["params"]}
+        _left = [n for n, p in loss_module.named_parameters() if p.requires_grad and id(p) not in _grouped]
+        if any(n.startswith("backbone.backbone.") for n in _left):
+            raise SystemExit(f"trainable backbone tensors in no optimizer group: {_left[:5]} ({len(_left)} in all)")
+        if _left:
+            print(f"[train] WARNING: {len(_left)} trainable tensors in no optimizer group (not stepped): {_left[:5]}")
+
+    if pseudo and not args.resume_from:
+        # The init release's weights into the ordinary channels (the stock W1; W2 dropped or routed through the
+        # hidden pseudo channels by --pseudo-start); the pseudo writers start at zero, so the start is the stock model
+        # (without W2, or with conv-layer separation) and the per-atom pseudo channels start exactly at zero. A resume
+        # skips this: the checkpoint holds every weight.
+        from safetensors.torch import load_file as _load_st
+        from saddleflow.models.uma_o3.from_stock import load_stock_state
+        _report = load_stock_state(loss_module, _load_st(str(Path(args.init_weights) / "model.safetensors")),
+                                   pseudo_start=args.pseudo_start, norm_compensation=args.pseudo_norm_compensation)
+        print(f"[train] uma_o3 start {args.pseudo_start} from {args.init_weights}: "
+              + ", ".join(f"{len(v)} {k}" for k, v in _report.items()))
+        _new_backbone = [k for k in _report["new"] if k.startswith("backbone.backbone.")]
+        _params = dict(loss_module.named_parameters())
+        _frozen_new = [k for k in _new_backbone if ".blocks." in k and k in _params and not _params[k].requires_grad]
+        if _frozen_new:
+            raise SystemExit(f"new pseudo tensors in the blocks are frozen: {_frozen_new[:5]}")
+        print(f"[train] new tensors left at their init: {[k for k in _report['new'] if k not in _new_backbone]} "
+              f"and {len(_new_backbone)} pseudo tensors of the backbone")
 
     train_cfg = TrainingConfig(
         output_dir=str(out_dir),
@@ -983,7 +1071,8 @@ def main():
         log_every=args.log_every, save_every_epochs=args.save_every_epochs,
         save_every_steps=args.save_every_steps,
         val_every_steps=args.val_every_steps,
-        init_weights=args.init_weights,
+        # uma_o3: the weights were loaded above (load_stock_state); the stock loader cannot fill grown tensors
+        init_weights=None if pseudo else args.init_weights,
         resume_from=args.resume_from,
         parity_even=args.parity_even,
         extras={
@@ -1047,6 +1136,13 @@ def main():
             "init_weights": args.init_weights,
             "parity_even": args.parity_even,
             "conv_layer_separation": bool(args.conv_layer_separation),
+            # uma_o3: the backbone settings rebuild it (eval_full_testset_K10.load_model, export_pretrained.py)
+            "pseudo_channels": int(args.pseudo_channels),
+            "pseudo_hidden_channels": o3_cfg["pseudo_hidden_channels"] if pseudo else None,
+            "pseudo_start": args.pseudo_start if pseudo else None,
+            "pseudo_num_experts": args.pseudo_num_experts,
+            "pseudo_norm_compensation": bool(args.pseudo_norm_compensation) if pseudo else None,
+            "o3_backbone": o3_cfg,
             "limit_triplets": args.limit_triplets,
             "dataset": f"MaterialsSaddles ({','.join(subsets)})",
             "shards_dirs": {s: str(staged[s]) for s in subsets},

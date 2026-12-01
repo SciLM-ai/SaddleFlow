@@ -45,6 +45,33 @@ with its `config.json` and `model.safetensors`. It runs one rank per GPU (`GPUS_
 GPUs) records each, so the global batch and the schedule stay those of FM2. Never resume on a different GPU count: warmup and
 the cosine horizon are counted in per-rank scheduler ticks. Each checkpoint is about 22 GB.
 
+`train_fm2.sh` is a fine-tune, not training from scratch: it starts from FM1's weights, and FM1 itself started from
+the pretrained UMA-M-1.1 backbone (the paper command in the repository's top-level guide).
+
+## Backbone variants
+
+The same recipe runs on two mirror-equivariant backbones, chosen with `MODEL` (`train_fm2.sh` defaults to `fm2`). Each
+is a fine-tune that starts from FM2 by default (`INIT=<release dir>` changes that, e.g. to FM1):
+
+| model | script | backbone | start |
+|---|---|---|---|
+| `fm2` | `train_fm2.sh` | stock UMA-M-1.1 | FM1 |
+| `fm_conv_separation` | `train_conv_separation.sh` | conv-layer separation (`train.py --conv-layer-separation`): every edge message keeps only its mirror-commuting part; same weights, no new parameters | FM2 |
+| `fm_o3` | `train_o3.sh` | uma_o3 with pseudo (mirror-odd) channels (`train.py --pseudo-channels`): FM2's weights in the ordinary channels, its W2 dropped, the pseudo channels starting at zero | FM2 |
+
+```bash
+MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_o3.sh
+MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_conv_separation.sh
+```
+
+`fm_o3` takes `PSEUDO_CHANNELS` (64), `PSEUDO_HIDDEN_CHANNELS` (64), `PSEUDO_START` (`zero`, or `conv_layer_separation`
+with `PSEUDO_HIDDEN_CHANNELS=128`, which starts as FM2 with conv-layer separation) and `PSEUDO_NUM_EXPERTS` (unset: the
+ordinary weights' 32 experts). 64/64 from zero is the Al fine-tune's pseudo64 arm. It builds its backbone from the
+starting release's `config.json`, so it reads `INIT` (or downloads FM2) also when resuming. Every script also takes
+`MAX_STEPS=N` (stop after N optimizer steps; warmup, cosine horizon and EMA window follow it) and `EXTRA_ARGS` (more
+`train.py` arguments, appended last). Export a checkpoint for `SaddleFlow.from_pretrained` with
+`examples/MaterialsSaddles/export_pretrained.py`; a uma_o3 run exports its pseudo channels in `config.json`.
+
 ## `provenance/`
 
 | file | what it is |

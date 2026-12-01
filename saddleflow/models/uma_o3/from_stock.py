@@ -65,6 +65,34 @@ def _stock_w1_w2(m_conv: SO2_m_Conv, w: torch.Tensor) -> tuple[torch.Tensor, tor
     return w1.reshape(*lead, L, h, L, c), w2.reshape(*lead, L, h, L, c)
 
 
+def o3_backbone_config(stock: dict, pseudo_channels: int, pseudo_hidden_channels: int | None = None,
+                       pseudo_num_experts: int | None = None) -> dict:
+    """The uma_o3 backbone settings: a stock backbone's (a release config.json's `backbone`) plus the pseudo ones."""
+    if pseudo_channels <= 0:
+        raise ValueError("a uma_o3 backbone needs pseudo_channels > 0")
+    cfg = {**stock, "pseudo_channels": int(pseudo_channels),
+           "pseudo_hidden_channels": int(pseudo_hidden_channels or pseudo_channels)}
+    if pseudo_num_experts is not None:
+        cfg["pseudo_num_experts"] = int(pseudo_num_experts)
+    return cfg
+
+
+def unfreeze_pseudo_router(backbone: nn.Module) -> list[str]:
+    """Make the pseudo experts' own router trainable (it exists with pseudo_num_experts > 0).
+
+    Training scripts unfreeze the backbone's blocks only, which leaves the stock router frozen as in stock training.
+    The pseudo router is new and starts random, so it must train too, or the pseudo experts' mixing stays random.
+    It is the only new tensor outside the blocks that the model's output depends on (the final norm's pseudo weights
+    act on pseudo channels that no head reads). Returns the names made trainable; call it wherever the training
+    model is rebuilt (training, evaluation, export), so the trainable set and the EMA order agree."""
+    router = getattr(backbone, "routing_mlp_pseudo", None)
+    if router is None:
+        return []
+    for p in router.parameters():
+        p.requires_grad_(True)
+    return [f"routing_mlp_pseudo.{n}" for n, _ in router.named_parameters()]
+
+
 @torch.no_grad()
 def zero_pseudo_writers(module: nn.Module, pseudo_start: str = "zero") -> list[str]:
     """Zero the "writers": the pseudo weights whose output goes into the per-atom pseudo channels, and with the zero

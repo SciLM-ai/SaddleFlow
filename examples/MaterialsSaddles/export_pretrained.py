@@ -5,7 +5,8 @@
 Writes <dir>/model.safetensors (the EMA weights by default, `--live` for the point estimate) and
 <dir>/config.json (the UMA backbone configuration, the time-FiLM blocks, the head depth, the trained
 tasks, the inference defaults, whether the backbone takes the per-atom flag of train.py --inject-flag and whether
-its conv layers are separated, train.py --conv-layer-separation).
+its conv layers are separated, train.py --conv-layer-separation). A uma_o3 run (train.py --pseudo-channels) exports
+its backbone settings with the pseudo channels, which is what makes from_pretrained build the uma_o3 backbone.
 Only unconditional models (--delta-endpoint-channels 0) are supported.
 """
 from __future__ import annotations
@@ -61,7 +62,8 @@ def main():
     config = {
         "model_type": "saddleflow-unconditional",
         "backbone_name": ex["backbone"],
-        "backbone": uma_backbone_config(ex["backbone"]),
+        # a uma_o3 run (train.py --pseudo-channels) records its backbone settings, pseudo channels included
+        "backbone": ex.get("o3_backbone") or uma_backbone_config(ex["backbone"]),
         "film_blocks": [int(b) for b in ex["early_time_film_blocks"].split(",")],
         "head_depth": int(ex["head_depth"]),
         "flag": bool(model.backbone.inject_flag),
