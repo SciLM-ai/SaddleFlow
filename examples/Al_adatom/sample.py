@@ -93,6 +93,10 @@ def main():
     p.add_argument("--radius", type=float, default=4.0, help="--mode ball: radius (A)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--draws", default=None, metavar="START:STOP",
+                   help="--mode ball: only draws START..STOP-1 of the --n-draw run, each with its centre and noise in "
+                        "that run (split a long run into short jobs; with the bias, continue from the previous "
+                        "piece's hills.npz and start at a multiple of --batch-size)")
     p.add_argument("--traj", default=str(here / "al_triplets.traj"))
     p.add_argument("--out", required=True)
     p.add_argument("--endpoint-fmax", action="store_true", help="record each endpoint's largest force (UMA-S-1.2)")
@@ -121,6 +125,16 @@ def main():
                    help="structures to avoid from the start (anything ase.io.read reads; e.g. known saddles)")
     t.add_argument("--traj_bias_hills", default=None, help="continue from a saved hills.npz (and its settings)")
     a = p.parse_args()
+    if a.draws is not None:
+        if a.mode != "ball":
+            raise SystemExit("--draws is for --mode ball")
+        start, stop = (int(v) for v in a.draws.split(":"))
+        if not 0 <= start < stop <= a.n:
+            raise SystemExit(f"--draws {a.draws} is not within 0:{a.n}")
+        if a.traj_bias and start % a.batch_size:
+            raise SystemExit("with --traj_bias, --draws must start at a multiple of --batch-size (as in the full run)")
+    else:
+        start, stop = 0, a.n
 
     frames = read(a.traj, ":")
     R, saddles = frames[0], frames[1::3]
@@ -158,8 +172,9 @@ def main():
         top = np.flatnonzero(mobile & (R.positions[:, 2] > R.positions[:, 2].max() - 2.5))
         centres = np.random.default_rng(a.seed).choice(top, a.n)
         out = model.propose([R] * a.n, n=1, seed=a.seed, task_name="oc20", batch_size=a.batch_size,
-                            atoms_to_move=[[int(c)] for c in centres], radius=a.radius, traj_bias=bias)
-        ends = [(row[0], {"centre": int(c), "draw": j}) for j, (row, c) in enumerate(zip(out, centres))]
+                            atoms_to_move=[[int(c)] for c in centres], radius=a.radius, traj_bias=bias,
+                            draws=range(start, stop))
+        ends = [(out[j][0], {"centre": int(centres[j]), "draw": j}) for j in range(start, stop)]
     Path(a.out).mkdir(parents=True, exist_ok=True)
     for e, info in ends:
         e.info = {"mode": a.mode, **info, **{k: v for k, v in e.info.items() if k.startswith("traj_bias_")}}
@@ -174,7 +189,8 @@ def main():
         bias.save(Path(a.out) / "hills.npz")
         (Path(a.out) / "traj_bias.json").write_text(json.dumps({**bias.config(), "symmetric": a.traj_bias_symmetric,
                                                                 "points": a.traj_bias_points,
-                                                                "continued_from": a.traj_bias_hills}, indent=1) + "\n")
+                                                                "continued_from": a.traj_bias_hills,
+                                                                "draws": [start, stop]}, indent=1) + "\n")
         st = {k: np.array([e.info[k] for e, _ in ends], float) for k in
               ("traj_bias_steps", "traj_bias_turn", "traj_bias_max_ratio", "traj_bias_capped", "traj_bias_nearest_end")}
         pushed = st["traj_bias_steps"] > 0

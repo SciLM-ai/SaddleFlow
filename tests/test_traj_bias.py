@@ -292,3 +292,28 @@ def test_unbiased_steps_leave_draws_alone(model):
     for a, b in zip(plain, biased):
         assert np.array_equal(a.positions, b.positions)
     assert biased[-1].info["traj_bias_hills"] > 0
+
+
+def test_draws_give_the_same_proposals_as_the_full_run(model):
+    at = _cell()
+    full = model.propose(at, n=6, seed=3, batch_size=2)
+    part = model.propose(at, n=6, seed=3, batch_size=2, draws=range(2, 5))
+    assert part[0] is None and part[1] is None and part[5] is None
+    for d in range(2, 5):
+        assert np.array_equal(full[d].positions, part[d].positions)
+
+
+def test_pieces_continued_from_saved_hills_equal_one_run(model, tmp_path):
+    """A biased run split at a batch boundary, the second piece continuing from the first's saved hills."""
+    at = _cell()
+    full = model.propose(at, n=6, seed=1, batch_size=2, traj_bias=TrajBias(**STRONG))
+    first = TrajBias(**STRONG)
+    a = model.propose(at, n=6, seed=1, batch_size=2, traj_bias=first, draws=range(0, 2))
+    first.save(tmp_path / "hills.npz")
+    b = model.propose(at, n=6, seed=1, batch_size=2, traj_bias=TrajBias.load(tmp_path / "hills.npz"),
+                      draws=range(2, 6))
+    pieces = a[:2] + b[2:]
+    assert any(p.info["traj_bias_steps"] > 0 for p in pieces[2:])        # the second piece was pushed
+    for f, p in zip(full, pieces):
+        assert np.allclose(f.positions, p.positions, atol=1e-6)
+        assert f.info["traj_bias_hills"] == p.info["traj_bias_hills"]

@@ -172,7 +172,8 @@ class SaddleFlow(nn.Module):
                 passes: int | None = None, steps: int | None = None, seed: int | None = None,
                 task_name: str | None = None, batch_size: int = 16, return_passes: bool = False,
                 atoms_to_move: Sequence[int] | Sequence[Sequence[int]] | None = None,
-                radius: float | None = None, traj_bias=None) -> list[Atoms] | list[list[Atoms]]:
+                radius: float | None = None, traj_bias=None,
+                draws: Sequence[int] | None = None) -> list[Atoms] | list[list[Atoms]]:
         """Propose `n` saddle points for each input structure.
 
         Args:
@@ -195,6 +196,10 @@ class SaddleFlow(nn.Module):
                 `profile`, `passes`, `steps`, `symmetries`; hills for this call only): every draw is turned away
                 from the trajectories of the draws of earlier batches of the same structure, so with it the result
                 depends on `batch_size`.
+            draws: run only these draws, as positions in the order structure by structure, draw by draw (draw d of
+                structure i is i * n + d); the others are left None. Every draw keeps the noise it has in the full
+                run, so a long run can be split into pieces that give the same proposals (with the trajectory bias,
+                start each piece at a multiple of `batch_size` and continue from the previous piece's hills).
 
         Returns:
             For one input structure, a list of `n` structures; for a list, one such list per structure.
@@ -232,6 +237,8 @@ class SaddleFlow(nn.Module):
                 if self.backbone.inject_flag and not bool(rec["fixed"].any()) and bool(moved.all()):
                     noise = noise - noise.mean(0)            # every atom noised, no anchor: no rigid shift (as trained)
                 jobs.append((i, d, rec, wrap_positions(pos + sigma * noise, rec["cell"])))
+        if draws is not None:                                # the noise of every draw is drawn above, in order
+            jobs = [jobs[k] for k in draws]
 
         bias = None
         if traj_bias is not None:
