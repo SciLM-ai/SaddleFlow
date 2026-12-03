@@ -188,6 +188,87 @@ class GateActivation(torch.nn.Module):
         return torch.cat((input_tensors_scalars, input_tensors_vectors), dim=1)
 
 
+class ParityGateActivation(torch.nn.Module):
+    """Gate for [ordinary (H) | pseudo (Hp)] features whose logits include pseudoscalars (pseudo_gate="parity").
+
+    gating_scalars: (N, lmax (H + Hp) + lmax H) = [even logits (lmax, H + Hp) | odd logits (lmax, H)]. The even
+        logits are what GateActivation takes: t_e for the ordinary channels, then t_p, each pseudo channel's own
+        gate, per l. The odd logits t_o come from pseudo inputs through a map with no bias, so they flip sign under a
+        mirror.
+    input_tensors: (N, K, H + Hp), row 0 = l0 m0, the other rows l >= 1 (mapped to l - 1 by `expand_index`).
+
+    With s± = sigmoid(phi(t_e ± t_o)) a mirror swaps s+ and s-, so g_even = (s+ + s-)/2 is invariant (it depends on
+    t_o**2) and g_odd = (s+ - s-)/2 is a pseudoscalar. Pseudo channel k is paired with ordinary channel k (k < Hp):
+        e' = g_even e + g_odd o,   o' = g_p o + g_odd e,   g_p = mean of sigmoid(phi(t_p ± t_o[:Hp])).
+    Ordinary channels k >= Hp get g_even only. With t_o = 0 and scalar_act="odd" this is GateActivation. With Hp = H,
+    t_p = t_e and scalar_act="pair" it is the stock gate run on u = e + o and w = e - o, recombined as half-sum
+    (ordinary) and half-difference (pseudo).
+
+    logit_act: phi, "identity" (edge gate) or "silu" (feed-forward gate, whose logits pass through SiLU first).
+    scalar_act: l = 0 activation, "odd" (SiLU on ordinary, x sigmoid(|x|) on pseudo, as GateActivation) or "pair"
+        (SiLU run on e0 ± o0 of each pair, recombined the same way; SiLU's odd part is x/2, so a pseudoscalar alone
+        passes linearly and its nonlinearity comes from its ordinary partner, as in the stock model).
+    """
+
+    def __init__(self, lmax: int, mmax: int, num_channels: int, pseudo_channels: int, m_prime: bool = False,
+                 logit_act: str = "identity", scalar_act: str = "odd") -> None:
+        super().__init__()
+        if not 0 < pseudo_channels <= num_channels:
+            raise ValueError(f"the parity gate pairs pseudo channel k with ordinary channel k: needs "
+                             f"0 < pseudo_channels ({pseudo_channels}) <= num_channels ({num_channels})")
+        if logit_act not in ("identity", "silu") or scalar_act not in ("odd", "pair"):
+            raise ValueError(f"logit_act {logit_act!r} (identity|silu), scalar_act {scalar_act!r} (odd|pair)")
+        ref = GateActivation(lmax, mmax, num_channels, m_prime=m_prime)  # only for its expand_index
+        self.register_buffer("expand_index", ref.expand_index.clone(), persistent=False)
+        self.lmax, self.mmax, self.m_prime = lmax, mmax, m_prime
+        self.num_channels, self.pseudo_channels = num_channels, pseudo_channels
+        self.logit_act, self.scalar_act = logit_act, scalar_act
+
+    def extra_repr(self) -> str:
+        return (f"lmax={self.lmax}, mmax={self.mmax}, num_channels={self.num_channels}, "
+                f"pseudo_channels={self.pseudo_channels}, logit_act={self.logit_act}, scalar_act={self.scalar_act}")
+
+    def forward(self, gating_scalars: torch.Tensor, input_tensors: torch.Tensor) -> torch.Tensor:
+        n, h, hp, L = input_tensors.shape[0], self.num_channels, self.pseudo_channels, self.lmax
+        z_even, z_odd = gating_scalars.split((L * (h + hp), L * h), dim=-1)
+        z_even = z_even.reshape(n, L, h + hp)           # reshape, not view: the split slices are not contiguous
+        t_e, t_p = z_even[..., :h], z_even[..., h:]
+        t_o = z_odd.reshape(n, L, h)
+        t_o_p = t_o[..., :hp]
+
+        # the four gate families in one sigmoid and one row expansion: [s+ (H) | s- (H) | p+ (Hp) | p- (Hp)]
+        z = torch.cat((t_e + t_o, t_e - t_o, t_p + t_o_p, t_p - t_o_p), dim=-1)
+        if self.logit_act == "silu":
+            z = F.silu(z)
+        s_plus, s_minus, p_plus, p_minus = torch.sigmoid(z).index_select(1, self.expand_index).split(
+            (h, h, hp, hp), dim=-1)
+        g_even, g_odd = 0.5 * (s_plus + s_minus), 0.5 * (s_plus - s_minus)
+        g_p, g_odd_p = 0.5 * (p_plus + p_minus), g_odd[..., :hp]
+
+        x0, xv = input_tensors.split((1, input_tensors.shape[1] - 1), dim=1)
+        e0, o0 = x0.split((h, hp), dim=-1)
+        ev, ov = xv.split((h, hp), dim=-1)
+
+        # l >= 1: paired ordinary channels take g_odd * (their pseudo partner); unpaired ones only g_even
+        e_v = g_even[..., :hp] * ev[..., :hp] + g_odd_p * ov
+        if hp < h:
+            e_v = torch.cat((e_v, g_even[..., hp:] * ev[..., hp:]), dim=-1)
+        o_v = g_p * ov + g_odd_p * ev[..., :hp]
+
+        # l = 0
+        if self.scalar_act == "pair":
+            fu, fw = F.silu(e0[..., :hp] + o0), F.silu(e0[..., :hp] - o0)
+            e_0 = 0.5 * (fu + fw)
+            if hp < h:
+                e_0 = torch.cat((e_0, F.silu(e0[..., hp:])), dim=-1)
+            o_0 = 0.5 * (fu - fw)
+        else:
+            e_0 = F.silu(e0)
+            o_0 = o0 * torch.sigmoid(o0.abs())
+
+        return torch.cat((torch.cat((e_0, o_0), dim=-1), torch.cat((e_v, o_v), dim=-1)), dim=1)
+
+
 class S2Activation(torch.nn.Module):
     """
     Assume we only have one resolution

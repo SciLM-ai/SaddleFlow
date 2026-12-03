@@ -73,3 +73,4 @@ rebuttal/
 
 # Personal / machine-specific Claude notes (research log, cluster paths); never commit
 CLAUDE.local.md
+uma_o3_pseudo_gate_instructions.md

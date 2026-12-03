@@ -424,3 +424,106 @@ def test_fuse_parity_selects_functions(monkeypatch):
     monkeypatch.setenv("SADDLEFLOW_FUSE_PARITY", "conv_output")
     with pytest.raises(ValueError, match="unknown"):
         so2_layers._fuse_selected("parity_conv_output")
+
+
+# ---------------------------------------------------------------- the pseudoscalar gate (ParityGateActivation), no backbone
+def _gate_inputs(lmax, mmax, h, hp, m_prime, n=11, seed=0):
+    """Random [e | o] features (n, K, H + Hp) and logits t_e (n, lmax, H), t_p (n, lmax, Hp), t_o (n, lmax, H)."""
+    from saddleflow.models.uma_o3.nn.activation import GateActivation
+
+    g = torch.Generator().manual_seed(seed)
+    k = 1 + GateActivation(lmax, mmax, h, m_prime=m_prime).expand_index.numel()
+    x = torch.randn(n, k, h + hp, generator=g, dtype=torch.float64)
+    t_e, t_p, t_o = (torch.randn(n, lmax, w, generator=g, dtype=torch.float64) for w in (h, hp, h))
+    return x, t_e, t_p, t_o
+
+
+def _gate_logits(t_e, t_p, t_o):
+    """ParityGateActivation's gating_scalars: [even (lmax, H + Hp) | odd (lmax, H)]."""
+    n = t_e.shape[0]
+    return torch.cat((torch.cat((t_e, t_p), -1).reshape(n, -1), t_o.reshape(n, -1)), -1)
+
+
+def _bond_mirror_rows(lmax, mmax):
+    """Signs (K,) of ordinary rows of an edge-frame tensor (m_prime layout) under a mirror through a plane containing
+    the bond: m = 0 and the first half of each order kept, the second half negated. Pseudo rows take the opposite."""
+    signs = [1.0] * (lmax + 1)
+    for m in range(1, mmax + 1):
+        signs += [1.0] * (lmax + 1 - m) + [-1.0] * (lmax + 1 - m)
+    return torch.tensor(signs, dtype=torch.float64)[None, :, None]
+
+
+GATE_WIDTHS = [(6, 6), (6, 4)]          # (H, Hp): every ordinary channel paired, or two left unpaired
+
+
+@pytest.mark.parametrize("scalar_act", ["odd", "pair"])
+@pytest.mark.parametrize("logit_act", ["identity", "silu"])
+@pytest.mark.parametrize("h,hp", GATE_WIDTHS, ids=[f"{a}-{b}" for a, b in GATE_WIDTHS])
+def test_parity_gate_is_mirror_equivariant(h, hp, logit_act, scalar_act):
+    """Mirrored inputs (sign_o e, sign_p o, t_e, t_p, -t_o) give mirrored outputs (sign_o e', sign_p o')."""
+    from saddleflow.models.uma_o3.nn.activation import ParityGateActivation
+
+    lmax = mmax = 2
+    gate = ParityGateActivation(lmax, mmax, h, hp, m_prime=True, logit_act=logit_act, scalar_act=scalar_act)
+    x, t_e, t_p, t_o = _gate_inputs(lmax, mmax, h, hp, True)
+    s = _bond_mirror_rows(lmax, mmax)
+    sign = torch.cat((s.expand(-1, -1, h), -s.expand(-1, -1, hp)), -1)
+    out = gate(_gate_logits(t_e, t_p, t_o), x)
+    out_m = gate(_gate_logits(t_e, t_p, -t_o), sign * x)
+    assert rel(out_m, sign * out) < 1e-12
+    # t_o matters, and so does the pseudo part of the input for the ordinary output (the point of the gate)
+    assert rel(gate(_gate_logits(t_e, t_p, 0 * t_o), x), out) > 1e-3
+    x_no_p = x.clone()
+    x_no_p[..., h:] = 0
+    assert rel(gate(_gate_logits(t_e, t_p, t_o), x_no_p)[..., :h], out[..., :h]) > 1e-3
+
+
+@pytest.mark.parametrize("logit_act", ["identity", "silu"])
+@pytest.mark.parametrize("m_prime", [True, False], ids=["edge", "node"])
+@pytest.mark.parametrize("h,hp", GATE_WIDTHS, ids=[f"{a}-{b}" for a, b in GATE_WIDTHS])
+def test_parity_gate_without_odd_logits_is_the_current_gate(h, hp, m_prime, logit_act):
+    """t_o = 0, scalar_act="odd": GateActivation(pseudo_channels=Hp) on the same (phi-activated) logits."""
+    import torch.nn.functional as F
+
+    from saddleflow.models.uma_o3.nn.activation import GateActivation, ParityGateActivation
+
+    lmax = mmax = 2
+    gate = ParityGateActivation(lmax, mmax, h, hp, m_prime=m_prime, logit_act=logit_act, scalar_act="odd")
+    ref = GateActivation(lmax, mmax, h, m_prime=m_prime, pseudo_channels=hp)
+    x, t_e, t_p, t_o = _gate_inputs(lmax, mmax, h, hp, m_prime)
+    z_even = torch.cat((t_e, t_p), -1).reshape(x.shape[0], -1)
+    phi = F.silu if logit_act == "silu" else (lambda z: z)
+    assert rel(gate(_gate_logits(t_e, t_p, 0 * t_o), x), ref(phi(z_even), x)) < 1e-14
+
+
+@pytest.mark.parametrize("logit_act", ["identity", "silu"])
+@pytest.mark.parametrize("m_prime", [True, False], ids=["edge", "node"])
+def test_parity_gate_is_the_stock_gate_on_both_mirror_images(m_prime, logit_act):
+    """Hp = H, t_p = t_e, scalar_act="pair": e' = (G(e+o, t_e+t_o) + G(e-o, t_e-t_o)) / 2 and o' the half-difference,
+    with G the stock GateActivation (fed phi of the logits)."""
+    import torch.nn.functional as F
+
+    from saddleflow.models.uma_o3.nn.activation import GateActivation, ParityGateActivation
+
+    lmax = mmax = 2 if m_prime else 3          # node (feed-forward) layout: mmax = lmax
+    h = 6
+    gate = ParityGateActivation(lmax, mmax, h, h, m_prime=m_prime, logit_act=logit_act, scalar_act="pair")
+    stock = GateActivation(lmax, mmax, h, m_prime=m_prime)
+    x, t_e, _, t_o = _gate_inputs(lmax, mmax, h, h, m_prime)
+    n = x.shape[0]
+    phi = F.silu if logit_act == "silu" else (lambda z: z)
+    e, o = x[..., :h], x[..., h:]
+    gu = stock(phi((t_e + t_o).reshape(n, -1)), e + o)
+    gw = stock(phi((t_e - t_o).reshape(n, -1)), e - o)
+    out = gate(_gate_logits(t_e, t_e, t_o), x)
+    assert rel(out[..., :h], 0.5 * (gu + gw)) < 1e-14
+    assert rel(out[..., h:], 0.5 * (gu - gw)) < 1e-14
+
+
+def test_parity_gate_checks_its_settings():
+    from saddleflow.models.uma_o3.nn.activation import ParityGateActivation
+
+    for kwargs in (dict(pseudo_channels=0), dict(pseudo_channels=7), dict(pseudo_channels=4, logit_act="relu"),
+                   dict(pseudo_channels=4, scalar_act="silu")):
+        with pytest.raises(ValueError):
+            ParityGateActivation(2, 2, 6, **kwargs)
