@@ -43,12 +43,28 @@ FOUND = ("success", "near success")
 OFF_SITE = 0.3      # A: an atom this far from every site of the minimum has left its site
 
 
+def off_site(geo, pos):
+    """The atoms (mobile-atom indices, ascending) more than OFF_SITE from every site of the minimum. An atom within
+    OFF_SITE of its own site is not one, so only the others are compared with every site."""
+    sites = geo.minimum.positions[geo.mobile]
+    idx = np.flatnonzero(np.linalg.norm(geo.mic(pos - sites), axis=1) > OFF_SITE)
+    if len(idx):
+        d = np.linalg.norm(geo.mic(pos[idx][:, None, :] - sites[None, :, :]), axis=-1).min(1)
+        idx = idx[d > OFF_SITE]
+    return idx
+
+
+def covers(geo, points, pos):
+    """Whether every one of `points` is within SAME of some atom of `pos`: necessary for set_distance < SAME."""
+    if len(points) == 0:
+        return True
+    return bool((np.linalg.norm(geo.mic(points[:, None, :] - pos[None, :, :]), axis=-1).min(1) < SAME).all())
+
+
 def signature(geo, pos):
     """What the operations leave unchanged: the sorted in-plane distances from the adatom's column and the sorted
     heights of the atoms that have left their sites, and the sorted heights of all atoms."""
-    sites = geo.minimum.positions[geo.mobile]
-    d = np.linalg.norm(geo.mic(pos[:, None, :] - sites[None, :, :]), axis=-1).min(1)
-    off = pos[d > OFF_SITE]
+    off = pos[off_site(geo, pos)]
     rel = geo.mic(off - geo.centre)
     return np.sort(np.linalg.norm(rel[:, :2], axis=1)), np.sort(off[:, 2]), np.sort(pos[:, 2])
 
@@ -56,6 +72,11 @@ def signature(geo, pos):
 def may_match(a, b):
     """A necessary condition for two structures to be one operation apart (within SAME)."""
     return all(len(x) == len(y) and (len(x) == 0 or np.abs(x - y).max() < SAME) for x, y in zip(a, b))
+
+
+def _heights(sigs):
+    """The sorted heights of all atoms (the last part of every signature), stacked: a vectorised first filter."""
+    return np.stack([s[2] for s in sigs]) if sigs else np.zeros((0, 0))
 
 
 def classes(geo, saddles=None):
@@ -71,14 +92,18 @@ def classes(geo, saddles=None):
         return i
 
     sig = [signature(geo, r) for r in saddles]
+    off = [r[off_site(geo, r)] for r in saddles]
+    z = _heights(sig)
     for i, r in enumerate(saddles):
-        candidates = [j for j in range(i + 1, len(saddles)) if root(j) != root(i) and may_match(sig[i], sig[j])]
+        close = i + 1 + np.flatnonzero(np.abs(z[i + 1:] - z[i]).max(1) < SAME) if i + 1 < len(saddles) else []
+        candidates = [int(j) for j in close if root(j) != root(i) and may_match(sig[i], sig[j])]
         for M in geo.ops.values():
             if not candidates:
                 break
-            moved = geo.apply(r, M)
+            moved, moved_off = geo.apply(r, M), geo.apply(off[i], M)      # the operations map sites onto sites
             for j in list(candidates):
-                if geo.set_distance(moved, saddles[j]) < SAME:
+                if (covers(geo, moved_off, saddles[j]) and covers(geo, off[j], moved)
+                        and geo.set_distance(moved, saddles[j]) < SAME):
                     parent[root(j)] = root(i)
                     candidates.remove(j)
     return [root(i) for i in range(len(saddles))]
@@ -90,30 +115,57 @@ def read_rows(directory):
 
 
 def structures(geo, positions):
-    """Greedy grouping of saddles (mobile atoms) within SAME, relabelled atoms allowed: (labels, representatives)."""
-    reps, rep_sig, labels = [], [], []
+    """Greedy grouping of saddles (mobile atoms) within SAME, relabelled atoms allowed: (labels, representatives).
+    Each structure joins the first earlier representative it matches."""
+    reps, rep_sig, rep_off, labels = [], [], [], []
+    z = None                                                 # the representatives' sorted heights, grown as needed
     for pos in positions:
         sig = signature(geo, pos)
-        for k, (r, rs) in enumerate(zip(reps, rep_sig)):
-            if may_match(sig, rs) and geo.set_distance(pos, r) < SAME:
-                labels.append(k)
-                break
-        else:
-            reps.append(pos); rep_sig.append(sig); labels.append(len(reps) - 1)
+        off = pos[off_site(geo, pos)]
+        hit = None
+        if reps:
+            for k in np.flatnonzero(np.abs(z[: len(reps)] - sig[2]).max(1) < SAME):
+                if (may_match(sig, rep_sig[k]) and covers(geo, off, reps[k]) and covers(geo, rep_off[k], pos)
+                        and geo.set_distance(pos, reps[k]) < SAME):
+                    hit = int(k)
+                    break
+        if hit is None:
+            if z is None or len(reps) == len(z):
+                z = np.concatenate([z, np.zeros_like(z)]) if z is not None else np.zeros((64, len(sig[2])))
+            z[len(reps)] = sig[2]
+            reps.append(pos); rep_sig.append(sig); rep_off.append(off); hit = len(reps) - 1
+        labels.append(hit)
     return labels, reps
+
+
+def swap_test(lx, ly, swaps, rng):
+    """Paired swap test of distinct counts: lx, ly are the two runs' labels per draw (None: nothing found). Returns
+    (observed difference in distinct labels, two-sided p, only in x, only in y)."""
+    X, Y = set(lx) - {None}, set(ly) - {None}
+    obs = len(X) - len(Y)
+    null = []
+    for _ in range(swaps):
+        swap = rng.random(len(lx)) < 0.5
+        sx = {u if not w else v for u, v, w in zip(lx, ly, swap)} - {None}
+        sy = {v if not w else u for u, v, w in zip(lx, ly, swap)} - {None}
+        null.append(len(sx) - len(sy))
+    return obs, (1 + sum(abs(n) >= abs(obs) for n in null)) / (1 + len(null)), len(X - Y), len(Y - X)
 
 
 def in_dataset(geo, reps, rep_class):
     """Classes that hold a dataset saddle: a representative one operation (or none) away from one."""
     ref_sig = [signature(geo, r) for r in geo.ref]
+    ref_off = [r[off_site(geo, r)] for r in geo.ref]
     known = set()
     for k, pos in enumerate(reps):
         if rep_class[k] in known:
             continue
-        moved = [geo.apply(pos, M) for M in geo.ops.values()]
+        off = pos[off_site(geo, pos)]
+        moved = [(geo.apply(pos, M), geo.apply(off, M)) for M in geo.ops.values()]
         sig = signature(geo, pos)                           # the operations leave the signature unchanged
         for j, r in enumerate(geo.ref):
-            if may_match(sig, ref_sig[j]) and any(geo.set_distance(m, r) < SAME for m in moved):
+            if may_match(sig, ref_sig[j]) and any(covers(geo, mo, r) and covers(geo, ref_off[j], m)
+                                                  and geo.set_distance(m, r) < SAME for m, mo in moved):
                 known.add(rep_class[k])
                 break
     return known
@@ -182,16 +234,8 @@ def main():
                 for k, what in ((1, "classes"), (0, "structures")):
                     lx = [per[x][d][k] if d in per[x] else None for d in draws]
                     ly = [per[y][d][k] if d in per[y] else None for d in draws]
-                    X, Y = set(lx) - {None}, set(ly) - {None}
-                    obs = len(X) - len(Y)
-                    null = []
-                    for _ in range(a.swaps):
-                        swap = rng.random(len(draws)) < 0.5
-                        sx = {u if not w else v for u, v, w in zip(lx, ly, swap)} - {None}
-                        sy = {v if not w else u for u, v, w in zip(lx, ly, swap)} - {None}
-                        null.append(len(sx) - len(sy))
-                    pval = (1 + sum(abs(n) >= abs(obs) for n in null)) / (1 + len(null))
-                    out.append(f"{what} {obs:+d} (p {pval:.3f}), only {x} {len(X - Y)} / only {y} {len(Y - X)}")
+                    obs, pval, only_x, only_y = swap_test(lx, ly, a.swaps, rng)
+                    out.append(f"{what} {obs:+d} (p {pval:.3f}), only {x} {only_x} / only {y} {only_y}")
                 lines.append(f"    {x} - {y}: " + ";  ".join(out))
         lines.append("")
 

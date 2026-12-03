@@ -9,6 +9,8 @@ in `atoms_to_move`) and integrates the flow; with the released defaults this is 
 (20 network evaluations), each pass restarting at t = 0 from the previous endpoint. A model with a per-atom flag
 input (`config["flag"]`, SaddleFlow FM2) is also told which atoms were displaced. The proposals are starting
 points for a saddle optimizer: `saddleflow.search.find_saddles` and `SaddleFlowSearch` run Sella on them.
+`propose(..., traj_bias=...)` turns later draws away from the trajectories of earlier ones (metadynamics-style hills;
+saddleflow.flow.traj_bias).
 """
 
 from __future__ import annotations
@@ -149,9 +151,10 @@ class SaddleFlow(nn.Module):
 
     @torch.no_grad()
     def _integrate(self, xs: list[torch.Tensor], recs: list[dict], steps: int,
-                   conditions: list[torch.Tensor] | None = None) -> list[torch.Tensor]:
+                   conditions: list[torch.Tensor] | None = None, hook=None) -> list[torch.Tensor]:
         """`steps` forward-Euler steps from t = 0 to 1 for a batch of systems (one network call per step).
-        `conditions`: per-system (N, 3) soft-mode conditions, for a model with a condition input (zero if None)."""
+        `conditions`: per-system (N, 3) soft-mode conditions, for a model with a condition input (zero if None).
+        `hook(xs, vs, k)`, if given, returns the per-system velocities to use at step k (saddleflow.flow.traj_bias)."""
         dev, B = self.device, len(xs)
         sizes = [int(r["Z"].shape[0]) for r in recs]
         fixed = torch.cat([r["fixed"] for r in recs]).to(dev)
@@ -166,15 +169,18 @@ class SaddleFlow(nn.Module):
             batch = data_list_collater(data, otf_graph=True).to(dev)
             h = self.backbone(batch, t, batch.batch, hint=hint, flag=flag)["node_embedding"]
             v = self.velocity_head(h, t, batch.batch)
-            v = apply_output_projections(v, fixed, batch.batch, B).cpu().float()
-            xs = [wrap_positions(x + dv / steps, r["cell"]) for x, dv, r in zip(xs, torch.split(v, sizes), recs)]
+            vs = torch.split(apply_output_projections(v, fixed, batch.batch, B).cpu().float(), sizes)
+            if hook is not None:
+                vs = hook(xs, vs, k)
+            xs = [wrap_positions(x + dv / steps, r["cell"]) for x, dv, r in zip(xs, vs, recs)]
         return xs
 
     def propose(self, atoms: Atoms | Sequence[Atoms], n: int = 1, *, sigma: float | None = None,
                 passes: int | None = None, steps: int | None = None, seed: int | None = None,
                 task_name: str | None = None, batch_size: int = 16, return_passes: bool = False,
                 atoms_to_move: Sequence[int] | Sequence[Sequence[int]] | None = None,
-                radius: float | None = None, condition=None) -> list[Atoms] | list[list[Atoms]]:
+                radius: float | None = None, condition=None, traj_bias=None,
+                draws: Sequence[int] | None = None) -> list[Atoms] | list[list[Atoms]]:
         """Propose `n` saddle points for each input structure.
 
         Args:
@@ -196,6 +202,15 @@ class SaddleFlow(nn.Module):
                 (N, 3) field for every draw, or an (n, N, 3) array of one field per draw (e.g. from
                 saddleflow.flow.soft_modes.random_condition); for a list of structures, one of these per structure.
                 None runs the model with the zero field ("no condition").
+            traj_bias: off when None. A `saddleflow.flow.traj_bias.TrajBias` (its hills persist across calls) or a
+                dictionary of its settings (`on`, `width`, `strength`, `length`, `max_push`, `tempering`, `deposit`,
+                `profile`, `passes`, `steps`, `symmetries`; hills for this call only): every draw is turned away
+                from the trajectories of the draws of earlier batches of the same structure, so with it the result
+                depends on `batch_size`.
+            draws: run only these draws, as positions in the order structure by structure, draw by draw (draw d of
+                structure i is i * n + d); the others are left None. Every draw keeps the noise it has in the full
+                run, so a long run can be split into pieces that give the same proposals (with the trajectory bias,
+                start each piece at a multiple of `batch_size` and continue from the previous piece's hills).
 
         Returns:
             For one input structure, a list of `n` structures; for a list, one such list per structure.
@@ -248,6 +263,14 @@ class SaddleFlow(nn.Module):
                     noise = noise - noise.mean(0)            # every atom noised, no anchor: no rigid shift (as trained)
                 jobs.append((i, d, rec, wrap_positions(pos + sigma * noise, rec["cell"]),
                              conds[i][d] if conds is not None else None))
+        if draws is not None:                                # the noise of every draw is drawn above, in order
+            jobs = [jobs[k] for k in draws]
+
+        bias = None
+        if traj_bias is not None:
+            from .flow.traj_bias import TrajBias
+            bias = TrajBias.from_config(traj_bias, device=self.device)
+            keys = [bias.register(at) for at in structures]
 
         out = [[None] * n for _ in structures]
         with _no_tf32():
@@ -256,8 +279,24 @@ class SaddleFlow(nn.Module):
                 xs, recs = [j[3].clone() for j in chunk], [j[2] for j in chunk]
                 cond = [j[4] for j in chunk] if conds is not None else None
                 trace = [[x.numpy().copy()] for x in xs] if return_passes else None
-                for _ in range(passes):
-                    xs = self._integrate(xs, recs, steps, conditions=cond)
+                hook = None
+                if bias is not None:
+                    bkeys = [keys[j[0]] for j in chunk]
+                    stats = [bias.new_stats(k) for k in bkeys]
+                    paths = [[] for _ in chunk]
+
+                    def hook(xs, vs, k, bkeys=bkeys, stats=stats, paths=paths):
+                        if bias.steps is not None and k not in bias.steps:
+                            return vs
+                        out_vs = []
+                        for j, (x, v) in enumerate(zip(xs, vs)):
+                            v_new, point = bias.step(bkeys[j], x, v, k / steps, steps, stats[j])
+                            paths[j].append(point)
+                            out_vs.append(v_new)
+                        return out_vs
+                for p in range(passes):
+                    xs = self._integrate(xs, recs, steps, conditions=cond,
+                                         hook=hook if bias is not None and p in bias.passes else None)
                     if return_passes:
                         for tr, x in zip(trace, xs):
                             tr.append(x.numpy().copy())
@@ -275,5 +314,11 @@ class SaddleFlow(nn.Module):
                         prop.info["passes"] = np.stack(trace[j], 0)
                     if c is not None:
                         prop.info["saddleflow_condition"] = c.numpy().copy()
+                    if bias is not None:
+                        stats[j]["traj_bias_nearest_end"] = bias.nearest(bkeys[j], xs[j])
+                        prop.info.update(stats[j])
                     out[i][d] = prop
+                if bias is not None:                                # this batch's hills, for the later batches
+                    for k, path, x in zip(bkeys, paths, xs):
+                        bias.finish(k, path, x)
         return out[0] if single else out
