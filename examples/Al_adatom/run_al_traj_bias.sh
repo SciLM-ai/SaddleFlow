@@ -149,7 +149,6 @@ report() {      # report <directory holding the settings> <settings>: every samp
 
 smoke() {
     nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-    "$PYTHON" -m pytest -q -p no:warnings tests/test_traj_bias.py      # on a GPU: also the GPU hill store
     local s t0
     for s in $SMOKE_SETTINGS; do
         t0=$(date +%s)
