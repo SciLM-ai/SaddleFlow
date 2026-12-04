@@ -28,7 +28,11 @@ Another node count works if it divides the global batch of 512 (`sbatch -N <node
 The uma_o3 models take longer per step and more memory than FM1, and their checkpoints are about 30 GB.
 
 - `examples/MaterialsSaddles/check_starts.py --stock uma-m-1p1` checks the starts on UMA-M on a CPU.
-- Sample as FM2 (×4 K5: `SF_NAPPLY=4 ... --K 5`) with `examples/MaterialsSaddles/dump_throws_batched.py` or
-  `SaddleFlow.from_pretrained(...).propose`, then score with Sella.
+- Export a checkpoint with `examples/MaterialsSaddles/export_pretrained.py --ckpt <OUT>/checkpoint_final --out <release>`
+  (EMA weights, the training σ and the inference defaults go with it). Then `saddleflow propose <structure> -o <out.traj>
+  --model <release> --n <draws>` proposes saddles (`--traj_bias` turns later draws away from earlier ones; `saddleflow
+  search` also converges them with Sella), as does `SaddleFlow.from_pretrained(<release>).propose(..., traj_bias=...)`.
+  Test-set evaluation (`examples/MaterialsSaddles/dump_throws_batched.py`, then Sella) draws once per case and has no
+  trajectory bias.
 - The uma_o3 layers compile a few small functions with `torch.compile` on GPUs; `SADDLEFLOW_FUSE_PARITY=0` runs them
   eagerly where Triton is unavailable.

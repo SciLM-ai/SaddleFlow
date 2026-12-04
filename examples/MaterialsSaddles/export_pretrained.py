@@ -61,7 +61,9 @@ def main():
         "flag": bool(model.backbone.inject_flag),
         "conv_layer_separation": bool(model.backbone.conv_layer_separation),
         "tasks": {"default": "omat", "map": task_map, "trained": sorted(set(task_map.values()))},
-        "inference": {**INFERENCE, "sigma": float(ex.get("path_noise_sigma", INFERENCE["sigma"]))},
+        # the training start noise: the mover noise for a run with mover-set starts (FM2's), else the path noise
+        "inference": {**INFERENCE, "sigma": float(ex.get("mover_sigma") if float(ex.get("mover_start_prob") or 0) > 0
+                                                  else ex.get("path_noise_sigma", INFERENCE["sigma"]))},
         "weights": "live" if a.live else "ema",
         "training_run": Path(a.ckpt).resolve().parent.name,
     }
