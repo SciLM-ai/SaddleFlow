@@ -1,38 +1,47 @@
-# Mirror-equivariant models: a full fine-tune of UMA-M under FM2's conditions
+# o3
 
-Three backbones that make SaddleFlow equivariant under mirrors and inversion (stock UMA, and so FM1, is equivariant only
-under rotations: its SO(2) convolutions' W2, the quarter-turn, breaks mirror symmetry). Each script trains one of them
-from base UMA-M-1.1, every block trained, as [FM1](../FM1) started, under [FM2](../FM2)'s training conditions: noise on a
-chosen set of atoms (mover-set starts), a per-atom flag that marks them (`--inject-flag`) and the rigid drift removed in
-bulk systems (`--align-com`); every other setting is FM2's (and FM1's). Each start applies to the backbone; the
-time-FiLM, the flag layers and the velocity head start fresh.
-
-| script | model | parameters | start |
-|---|---|---|---|
-| `train_conv_layer_separation.sh` | conv-layer separation: every edge message keeps only its mirror-commuting part | 1.4 B (UMA-M's) | UMA-M with separation |
-| `train_uma_o3_w2_routed.sh` | linear-only uma_o3: 32 per-atom pseudo (mirror-odd) channels, 128 hidden pseudo channels | about 1.9 B | `w2_routed`: UMA-M's W2 goes through the hidden pseudo channels, so the start is UMA-M with separation; the per-atom pseudo channels start at zero |
-| `train_uma_o3_symmetrised.sh` | full uma_o3: the above plus the parity nonlinearities and the parity head | about 2.0 B | `symmetrised`: the mirror-averaged UMA-M backbone, truncated to 32 pseudo channels |
-
-Each is a Slurm batch script (64 nodes, one GPU each, 48 h per allocation; FM2's stock model took about 63 h on 64
-GH200s, so expect two or more allocations). Submit it from the repository root, with your
-cluster's account and partition options:
+This folder holds the Slurm scripts that train the three mirror-equivariant SaddleFlow backbones. Stock UMA, and with
+it FM1 and FM2, is equivariant under rotations only, because the W2 (quarter-turn) part of its SO(2) convolutions breaks
+mirror symmetry. Each script is a full fine-tune of base UMA-M-1.1 with every block trained, as in [FM1](../FM1), under
+the training conditions of [FM2](../FM2): mover-set starts with noise on a chosen set of atoms, a per-atom flag input
+for those atoms (`--inject-flag`), and removal of the rigid drift in bulk systems (`--align-com`). All other settings
+are FM2's. Each start applies to the backbone only, and the time-FiLM, flag layers and velocity head start from their
+initialisation.
 
 ```bash
-sbatch -A <account> --export=ALL,OUT=<output dir>,MATERIALSSADDLES_ROOT=<v2 data> examples/o3/train_uma_o3_symmetrised.sh
-# after the time limit, on the same number of GPUs:
-sbatch -A <account> --export=ALL,OUT=<output dir>,MATERIALSSADDLES_ROOT=<v2 data>,RESUME_FROM=<output dir>/checkpoint_step_NNNNNNNN \
-    examples/o3/train_uma_o3_symmetrised.sh
+sbatch -A <account> --export=ALL,OUT=<output dir>,MATERIALSSADDLES_ROOT=<v2 data> \
+    examples/o3/train_uma_o3_symmetrised.sh    # run from the repository root
 ```
 
-Another node count works if it divides the global batch of 512 (`sbatch -N <nodes>`); never resume on a different one.
-The uma_o3 models take longer per step and more memory than FM1, and their checkpoints are about 30 GB.
+| Script | Contents |
+|---|---|
+| `train_conv_layer_separation.sh` | Conv-layer separation, which keeps only the mirror-commuting part of every edge message; UMA-M's architecture and weights (1.4 B parameters), starting from UMA-M with separation applied. |
+| `train_uma_o3_w2_routed.sh` | Linear-only uma_o3 with 32 per-atom pseudo (mirror-odd) channels and 128 hidden pseudo channels (about 1.9 B parameters), starting from `w2_routed`: UMA-M's W2 is routed through the hidden pseudo channels and the per-atom pseudo channels are zero, so the start equals UMA-M with conv-layer separation. |
+| `train_uma_o3_symmetrised.sh` | Full uma_o3, which adds the parity gate, the paired l = 0 activation and norm, and the parity head to the linear model (about 2.0 B parameters), starting from `symmetrised`: the mirror-averaged UMA-M backbone with its odd part truncated to 32 pseudo channels. |
 
-- `examples/MaterialsSaddles/check_starts.py --stock uma-m-1p1` checks the starts on UMA-M on a CPU.
-- Export a checkpoint with `examples/MaterialsSaddles/export_pretrained.py --ckpt <OUT>/checkpoint_final --out <release>`
-  (EMA weights, the training σ and the inference defaults go with it). Then `saddleflow propose <structure> -o <out.traj>
-  --model <release> --n <draws>` proposes saddles (`--traj_bias` turns later draws away from earlier ones; `saddleflow
-  search` also converges them with Sella), as does `SaddleFlow.from_pretrained(<release>).propose(..., traj_bias=...)`.
-  Test-set evaluation (`examples/MaterialsSaddles/dump_throws_batched.py`, then Sella) draws once per case and has no
-  trajectory bias.
-- The uma_o3 layers compile a few small functions with `torch.compile` on GPUs; `SADDLEFLOW_FUSE_PARITY=0` runs them
-  eagerly where Triton is unavailable.
+Each script requests 64 nodes with one GPU each and 48 hours, as in FM1 and FM2, and takes only `OUT`,
+`MATERIALSSADDLES_ROOT` and an optional `RESUME_FROM`. Any node count that divides the global batch of 512 gives the same
+schedule (`sbatch -N <nodes>`). The uma_o3 models use more memory and time per step than FM2, and their checkpoints are
+about 30 GB. `examples/MaterialsSaddles/check_starts.py --stock uma-m-1p1` checks the w2_routed and symmetrised starts
+on UMA-M on a CPU.
+
+## Resuming, exporting and sampling
+
+FM2's stock model took about 63 hours on 64 GH200s, so a run needs at least two allocations. A run resumes from its
+latest checkpoint with `RESUME_FROM`, on the same number of GPUs, since warmup and the cosine schedule are counted in
+per-rank scheduler ticks. `examples/MaterialsSaddles/export_pretrained.py` writes a checkpoint's EMA weights, the
+training noise width and the inference defaults to a release directory for `SaddleFlow.from_pretrained`. The
+`saddleflow propose` command and `SaddleFlow.propose` sample saddle proposals from a release, and `--traj_bias` biases
+later draws away from the flow paths of earlier draws of the same structure.
+
+```bash
+sbatch -A <account> --export=ALL,OUT=<output dir>,MATERIALSSADDLES_ROOT=<v2 data>,RESUME_FROM=<output dir>/checkpoint_step_NNNNNNNN \
+    examples/o3/train_uma_o3_symmetrised.sh                                                  # resume
+python examples/MaterialsSaddles/export_pretrained.py --ckpt <output dir>/checkpoint_final --out <release>   # export
+saddleflow propose <structure> -o <proposals.traj> --model <release> --n <draws> --traj_bias          # sample
+```
+
+`saddleflow search` also converges the proposals with Sella. The test-set evaluation in
+`examples/MaterialsSaddles/dump_throws_batched.py` draws once per case and has no trajectory bias. The uma_o3 layers
+compile a few small functions with `torch.compile` on GPUs, and `SADDLEFLOW_FUSE_PARITY=0` runs them eagerly where
+Triton is unavailable.
