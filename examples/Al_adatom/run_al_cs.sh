@@ -6,11 +6,14 @@
 #
 # The arms (ARM):
 #     pseudo16_from_separation  16 pseudo channels, 128 pseudo hidden, started at FM2 with conv-layer separation
-#     pseudo64_zero             64 pseudo channels, 128 pseudo hidden, every parity switch on (pseudo gate, paired l = 0
-#                               activation and norm, stock-form FiLM, parity head), pseudo weights started at zero
-#                               (FM2 with W2 dropped; the writers into the pseudo channels zero, the readers random)
-#     pseudo64_symmetrised      the same model started at the mirror-averaged FM2, truncated to 64 pseudo channels (the
-#                               odd parts of channels 64..127 dropped after every layer)
+#     pseudo<Cp>_zero           Cp pseudo channels (Cp <= 128; 32 by default), 128 pseudo hidden, every parity switch on
+#                               (pseudo gate, paired l = 0 activation and norm, stock-form FiLM, parity head), pseudo
+#                               weights started at zero (FM2 with W2 dropped; the writers into the pseudo channels zero,
+#                               the readers random)
+#     pseudo<Cp>_symmetrised    the same model started at the mirror-averaged FM2, truncated to Cp pseudo channels (the
+#                               odd parts of channels Cp..127 dropped after every layer)
+# The step-0 check (check_symmetrised.py --step0) found no plateau in how much of the mirror-averaged FM2 the truncated
+# start keeps (Cp 32/48/64/96: 24/31/44/70 %), so Cp is chosen by cost: 32 (1.96 B trainable; 64: 2.31 B).
 #
 # What runs (each stage of a chain waits for the one before):
 #     memcheck  ARM=<arm>: train.py for MEMCHECK_STEPS steps in benchmark mode (no checkpoint): step time and peak
@@ -24,10 +27,10 @@
 #     git worktree add --detach /u/gqs7zr/SaddleFlow-<commit> <commit>
 #     REPO=/u/gqs7zr/SaddleFlow-<commit> bash examples/Al_adatom/run_al_cs.sh memcheck-submit
 #     REPO=/u/gqs7zr/SaddleFlow-<commit> bash examples/Al_adatom/run_al_cs.sh submit        # ARMS x SEEDS chains
-#     REPO=... ARMS="pseudo64_symmetrised" SEEDS="43" bash examples/Al_adatom/run_al_cs.sh submit
+#     REPO=... ARMS="pseudo32_symmetrised" SEEDS="43" bash examples/Al_adatom/run_al_cs.sh submit
 #
 # Where everything goes (DATA=/bigtemp/gqs7zr/saddleflow):
-#     $DATA/experiments/al_<arm>[_seed<N>]/ckpt/release          the fine-tune (checkpoint_final: ~35 GB for pseudo64)
+#     $DATA/experiments/al_<arm>[_seed<N>]/ckpt/release          the fine-tune (checkpoint_final: ~30 GB for pseudo32)
 #     $DATA/experiments/al_<arm>[_seed<N>]/samples/{movers,ball}/endpoints.traj
 #     $DATA/experiments/al_<arm>[_seed<N>]/logs/
 #     $DATA/results/al_cs/compare.txt, memcheck/
@@ -42,12 +45,12 @@ N_BALL=2000
 SAMPLE_SEED=0
 MEMCHECK_STEPS=10
 MEMCHECK_WARMUP=3
-ARMS=${ARMS:-"pseudo64_zero pseudo64_symmetrised"}     # submit: these arms ...
+ARMS=${ARMS:-"pseudo32_zero pseudo32_symmetrised"}     # submit: these arms ...
 SEEDS=${SEEDS:-"42 43"}                                  # ... with these training seeds
-TRAIN_GPUS=${TRAIN_GPUS:-"h100_94gb|a100_80gb"}  # pseudo16: ~50 GB peak; the 40-48 GB cards cannot hold pseudo64's
-                                                 # weights, gradients, Adam state and EMA (~46 GB)
+TRAIN_GPUS=${TRAIN_GPUS:-"h100_94gb|a100_80gb"}  # pseudo16 (1.76 B): ~50 GB peak; pseudo32 (1.96 B)
+                                                 # needs ~39 GB for weights, gradients, Adam state and EMA alone
 SAMPLE_GPUS=${SAMPLE_GPUS:-$TRAIN_GPUS}          # inference only; smaller cards untested
-TRAIN_TIME=${TRAIN_TIME:-06:00:00}               # pseudo16 on A100-80GB: 2 h 20 min; pseudo64 ~1.3x the compute
+TRAIN_TIME=${TRAIN_TIME:-06:00:00}               # pseudo16 on A100-80GB: 2 h 20 min; pseudo32 ~1.1x the compute
 SAMPLE_TIME=${SAMPLE_TIME:-12:00:00}             # pseudo16 on A100-80GB: 5 h 25 min
 
 # ---------------------------------------------------------------- where things are
@@ -67,15 +70,16 @@ export XDG_CACHE_HOME=$CACHE/xdg FAIRCHEM_CACHE_DIR=$CACHE/fairchem
 seed_tag() { [ "$1" = 42 ] && echo "" || echo "_seed$1"; }
 exp_dir() { echo "$DATA/experiments/al_$1$(seed_tag "$2")"; }     # arm, seed
 
-PSEUDO64=(--pseudo-channels 64 --pseudo-hidden-channels 128 --pseudo-gate parity --pseudo-scalar-act pair
-          --pseudo-norm pair --pseudo-film-l0 none --head-pseudo)
+SWITCHES=(--pseudo-hidden-channels 128 --pseudo-gate parity --pseudo-scalar-act pair --pseudo-norm pair
+          --pseudo-film-l0 none --head-pseudo)
+arm_cp() { local cp=${1#pseudo}; echo "${cp%%_*}"; }     # pseudo32_zero -> 32
 arm_args() {    # arm -> ARGS
     ARGS=(--init "$FM2" --num-epochs $EPOCHS --batch-size $BATCH --seed $TRAIN_SEED)
     case "$1" in
         pseudo16_from_separation)
             ARGS+=(--pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start conv_layer_separation) ;;
-        pseudo64_zero)        ARGS+=("${PSEUDO64[@]}" --pseudo-start zero) ;;
-        pseudo64_symmetrised) ARGS+=("${PSEUDO64[@]}" --pseudo-start symmetrised) ;;
+        pseudo[0-9]*_zero|pseudo[0-9]*_symmetrised)
+            ARGS+=(--pseudo-channels "$(arm_cp "$1")" "${SWITCHES[@]}" --pseudo-start "${1#*_}") ;;
         *) echo "unknown arm $1" >&2; exit 1 ;;
     esac
 }
@@ -87,9 +91,9 @@ check_release() {   # arm, release directory
         pseudo16_from_separation)
             release_has "$2" '"pseudo_channels": 16'; release_has "$2" '"pseudo_hidden_channels": 128'
             release_has "$2" '"pseudo_start": "conv_layer_separation"' ;;
-        pseudo64_*)
-            release_has "$2" '"pseudo_channels": 64'; release_has "$2" '"pseudo_hidden_channels": 128'
-            release_has "$2" "\"pseudo_start\": \"${1#pseudo64_}\""
+        pseudo[0-9]*_zero|pseudo[0-9]*_symmetrised)
+            release_has "$2" "\"pseudo_channels\": $(arm_cp "$1")"; release_has "$2" '"pseudo_hidden_channels": 128'
+            release_has "$2" "\"pseudo_start\": \"${1#*_}\""
             release_has "$2" '"pseudo_gate": "parity"'; release_has "$2" '"pseudo_scalar_act": "pair"'
             release_has "$2" '"pseudo_norm": "pair"'; release_has "$2" '"pseudo_film_l0": "none"'
             release_has "$2" '"head_pseudo": true' ;;
