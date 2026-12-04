@@ -68,3 +68,18 @@ def test_unpinned_roundtrip_really_is_lossy():
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
         got = unpinned(pos, CELL).float()
     assert (got - ref).norm(dim=-1).max() > 0.01
+
+
+def test_coordinate_helpers_keep_float64():
+    """float64 input is wrapped in float64 (the fp32 pin is a floor, not a cast): float32 rounding of ~10 A
+    coordinates (~1e-6 A) would otherwise leak into float64 equivariance checks."""
+    from saddleflow.data.transforms import mic_displacement, wrap_positions
+
+    g = torch.Generator().manual_seed(0)
+    cell = torch.tensor([[11.3, 0.0, 0.0], [1.7, 12.9, 0.0], [0.4, 0.9, 10.1]], dtype=torch.float64)
+    x = 30 * torch.rand(50, 3, generator=g, dtype=torch.float64) - 10
+    w = wrap_positions(x, cell)
+    frac = (w - x) @ torch.linalg.inv(cell)                 # a lattice translation: integer to float64 precision
+    assert w.dtype == torch.float64 and (frac - frac.round()).abs().max() < 1e-12
+    d = mic_displacement(w + 1e-3, x, cell)                 # target - current, minimum image
+    assert d.dtype == torch.float64 and (d - 1e-3).abs().max() < 1e-12

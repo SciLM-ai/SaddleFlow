@@ -1,4 +1,4 @@
-"""Checks of the symmetrised uma_o3 start on the real FM2 (forward passes only, strict fp32; runs on CPU).
+"""Checks of the symmetrised uma_o3 start on the real FM2 (forward passes only, fp32 or --float64; runs on CPU).
 
 1. One pass of FM2 loaded with pseudo_start="symmetrised" (C_p = C = 128, H_p = H = 128, shared experts, every parity
    switch on, head_pseudo) must give the mirror-averaged FM2 velocity, (v_FM2(x) - v_FM2(I x)) / 2, and the
@@ -7,6 +7,9 @@
 2. FM2's odd fraction: FM2 runs on x and I x once; at each block's output, e, o = (h(x) +- D(I) h(I x)) / 2 with
    D(I) = (-1)^l, and ||o|| / ||e|| is recorded. That is how much of FM2's internal content a zero start (pseudo
    channels at zero) throws away. The per-block o tensors are saved (--save-odd) for a later PCA.
+3. FM2's own float32 floor: the rotation-equivariance error of the stock velocity, |v(R x) - R v(x)| / |v(x)|, for one
+   random rotation R. The containment can be no tighter than this; --float64 removes it (up to the float32 that
+   stays inside fairchem, ~1e-8).
 
     python examples/Al_adatom/check_symmetrised.py --out /bigtemp/$USER/saddleflow/experiments/symmetrised_check
 
@@ -52,6 +55,9 @@ def parse_args():
     p.add_argument("--sigma", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--threads", type=int, default=0, help="torch CPU threads (0: torch's default)")
+    p.add_argument("--float64", action="store_true", help="run every model in float64 (twice the memory)")
+    p.add_argument("--per-block", action="store_true",
+                   help="also compare the symmetrised model with the mirror average at every block's output")
     p.add_argument("--save-odd", action="store_true", help="save the per-block odd parts o (float16) for a PCA")
     p.add_argument("--out", required=True)
     return p.parse_args()
@@ -71,21 +77,26 @@ def structures(args):
         x = start + args.sigma * torch.randn(start.shape, generator=g, dtype=torch.float64) * (~fixed)[:, None]
         disp = (r["saddle_un_pos"].double() - start).norm(dim=1)
         flag = (disp >= 0.5 * disp.max()) & ~fixed
-        out.append((f"{kind}{i}", r, wrap_positions(x, cell).float(), flag))
+        out.append((f"{kind}{i}", r, wrap_positions(x, cell).to(torch.get_default_dtype()), flag))
     return out
 
 
-def batch_of(model, r, x):
+def batch_of(model, r, x, cell):
     _, task = model._task(None, r["task_name"])       # oc22 is routed through oc20, as in propose
-    data = build_atomic_data(x, r["Z"], r["cell"].float(), task, r["charge"], r["spin"], r["fixed"])
+    data = build_atomic_data(x, r["Z"], cell, task, r["charge"], r["spin"], r["fixed"])
+    for k in ("pos", "cell", "cell_offsets"):          # build_atomic_data goes through float32 numpy
+        setattr(data, k, getattr(data, k).to(torch.get_default_dtype()))
+    if x.dtype == torch.float64:
+        data.pos = x.clone()
+        data.cell = cell.to(torch.float64).reshape(data.cell.shape)
     return data_list_collater([data], otf_graph=True)
 
 
-def run(model, r, x, flag, t):
-    """(node embeddings, pseudo embeddings or None, velocity) of one structure."""
-    b = batch_of(model, r, x)
+def run(model, r, x, flag, t, cell=None):
+    """(node embeddings, pseudo embeddings or None, velocity) of one structure (cell: r["cell"] by default)."""
+    b = batch_of(model, r, x, (r["cell"] if cell is None else cell).to(x.dtype))
     tt = torch.full((1,), t)
-    emb = model.backbone(b, tt, b.batch, flag=flag.float() if model.backbone.inject_flag else None)
+    emb = model.backbone(b, tt, b.batch, flag=flag.to(x.dtype) if model.backbone.inject_flag else None)
     v = model.velocity_head(emb["node_embedding"], tt, b.batch, x_pseudo=emb.get("node_embedding_pseudo"))
     return emb["node_embedding"], emb.get("node_embedding_pseudo"), v
 
@@ -98,11 +109,13 @@ def main():
     args = parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
+    if args.float64:
+        torch.set_default_dtype(torch.float64)
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     init = Path(args.init) if Path(args.init).is_dir() else Path(snapshot_download(
         args.init, revision=args.revision, allow_patterns=["config.json", "model.safetensors"]))
     t0 = time.time()
-    stock = SaddleFlow.from_pretrained(str(init), device="cpu")
+    stock = SaddleFlow.from_pretrained(str(init), device="cpu").to(torch.get_default_dtype())
     lmax = stock.backbone.backbone.lmax
     sign = torch.cat([torch.full((2 * l + 1,), (-1.0) ** l) for l in range(lmax + 1)])[None, :, None]
     blocks = stock.backbone.backbone.blocks
@@ -111,12 +124,14 @@ def main():
     items = structures(args)
     print(f"[check] FM2 from {init} ({time.time() - t0:.0f} s); {len(items)} structures, t = {args.t}", flush=True)
 
-    refs, odd_fraction = {}, {}
+    rot = torch.linalg.qr(torch.randn(3, 3, generator=torch.Generator().manual_seed(args.seed + 1),
+                                      dtype=torch.float64))[0].to(torch.get_default_dtype())
+    refs, odd_fraction, rot_floor, block_refs = {}, {}, {}, {}
     with torch.no_grad():
         for name, r, x, flag in items:
             captured.clear()
             h, _, v = run(stock, r, x, flag, args.t)
-            x_i = wrap_positions(-x.double(), r["cell"].double()).float()
+            x_i = wrap_positions(-x.double(), r["cell"].double()).to(x.dtype)
             h_i, _, v_i = run(stock, r, x_i, flag, args.t)
             per_block = []
             n = len(blocks)
@@ -125,12 +140,16 @@ def main():
                 e_b, o_b = 0.5 * (a + sign * b), 0.5 * (a - sign * b)
                 per_block.append((o_b.norm() / e_b.norm()).item())
                 odd[f"block{k}"] = o_b.half()
+                if args.per_block:
+                    block_refs.setdefault(name, []).append((e_b, o_b))
             if args.save_odd:
                 torch.save(odd, out / f"odd_{name}.pt")
             odd_fraction[name] = per_block
+            _, _, v_r = run(stock, r, x @ rot.T, flag, args.t, cell=r["cell"].to(x.dtype) @ rot.T)
+            rot_floor[name] = rel(v_r, v @ rot.T)
             refs[name] = (0.5 * (h + sign * h_i), 0.5 * (h - sign * h_i), 0.5 * (v - v_i), v)
             print(f"[check] {name}: {len(x)} atoms, odd fraction by block "
-                  + " ".join(f"{f:.3f}" for f in per_block), flush=True)
+                  + " ".join(f"{f:.3f}" for f in per_block) + f"; FM2 rotation floor {rot_floor[name]:.1e}", flush=True)
     for hk in hooks:
         hk.remove()
     config = dict(stock.config)
@@ -141,7 +160,7 @@ def main():
     config["backbone"] = {**config["backbone"], "pseudo_channels": c,
                           "pseudo_hidden_channels": config["backbone"]["hidden_channels"], **SYMMETRISED}
     config.update(pseudo_film_l0="none", head_pseudo=True)
-    model = SaddleFlow(config)
+    model = SaddleFlow(config).to(torch.get_default_dtype())
     report = load_stock_state(model, state, pseudo_start="symmetrised")
     model.eval()
     del state
@@ -149,26 +168,38 @@ def main():
           f"{len(report['tied'])} modules tied); {time.time() - t0:.0f} s", flush=True)
 
     rows = []
+    sym_blocks = []
+    if args.per_block:
+        hooks = [blk.register_forward_hook(lambda m, i, o: sym_blocks.append(o.detach()))
+                 for blk in model.backbone.backbone.blocks]
     with torch.no_grad():
         for name, r, x, flag in items:
+            sym_blocks.clear()
             e, o, v = run(model, r, x, flag, args.t)
+            if args.per_block:
+                print(f"[check] {name} by block: " + " ".join(
+                    f"{k}: e {rel(h[..., :c], e_b):.1e} o {rel(h[..., c:], o_b):.1e}"
+                    for k, (h, (e_b, o_b)) in enumerate(zip(sym_blocks, block_refs[name]))), flush=True)
             e_ref, o_ref, v_sym, v_stock = refs[name]
             row = {"name": name, "atoms": len(x), "rel_v": rel(v, v_sym), "rel_e": rel(e, e_ref),
                    "rel_o": rel(o, o_ref), "odd_final": (o_ref.norm() / e_ref.norm()).item(),
-                   "stock_vs_sym_v": rel(v_stock, v_sym), "odd_fraction_by_block": odd_fraction[name]}
+                   "stock_vs_sym_v": rel(v_stock, v_sym), "rotation_floor_v": rot_floor[name],
+                   "odd_fraction_by_block": odd_fraction[name]}
             rows.append(row)
-            print(f"[check] {name}: rel v {row['rel_v']:.1e}, e {row['rel_e']:.1e}, o {row['rel_o']:.1e}; "
+            print(f"[check] {name}: rel v {row['rel_v']:.1e} (FM2 rotation floor {row['rotation_floor_v']:.1e}), "
+                  f"e {row['rel_e']:.1e}, o {row['rel_o']:.1e}; "
                   f"FM2 vs its mirror average {row['stock_vs_sym_v']:.1e}", flush=True)
     worst = max(r["rel_v"] for r in rows)
     summary = {"passed": bool(worst < 1e-4), "worst_rel_v": worst, "worst_rel_e": max(r["rel_e"] for r in rows),
-               "worst_rel_o": max(r["rel_o"] for r in rows),
+               "worst_rel_o": max(r["rel_o"] for r in rows), "worst_rotation_floor_v": max(rot_floor.values()),
+               "dtype": str(torch.get_default_dtype()),
                "median_odd_fraction_by_block": np.median([r["odd_fraction_by_block"] for r in rows], axis=0).tolist(),
                "t": args.t, "sigma": args.sigma, "seed": args.seed, "init": str(init), "rows": rows}
-    (out / "symmetrised_check.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / f"symmetrised_check{'_f64' if args.float64 else ''}.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"[check] {'PASS' if summary['passed'] else 'FAIL'}: worst rel v {worst:.1e} (needs < 1e-4), worst e "
           f"{summary['worst_rel_e']:.1e}, o {summary['worst_rel_o']:.1e}; median odd fraction by block "
           + " ".join(f"{f:.3f}" for f in summary["median_odd_fraction_by_block"])
-          + f"; {time.time() - t0:.0f} s; wrote {out / 'symmetrised_check.json'}")
+          + f"; worst FM2 rotation floor {summary['worst_rotation_floor_v']:.1e}; {time.time() - t0:.0f} s; wrote {out}")
 
 
 if __name__ == "__main__":

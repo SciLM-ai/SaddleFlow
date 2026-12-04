@@ -26,10 +26,11 @@ def wrap_positions(positions: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
         Wrapped positions, same shape as input.
     """
     # These are matmuls: torch.autocast would run them in bf16, quantising
-    # ~10 A coordinates to ~0.05 A. Force fp32 regardless of autocast.
+    # ~10 A coordinates to ~0.05 A. Force at least fp32 regardless of autocast (fp64 input stays fp64).
+    wide = torch.promote_types(positions.dtype, torch.float32)
     with torch.autocast(device_type=positions.device.type, enabled=False):
-        p32 = positions.float()
-        c32 = cell.float()
+        p32 = positions.to(wide)
+        c32 = cell.to(wide)
         frac = p32 @ torch.linalg.inv(c32)
         frac = frac - torch.floor(frac)
         out = frac @ c32
@@ -60,9 +61,10 @@ def mic_displacement(
     # spacing grows with magnitude. It is still the training target and the
     # delta_R/delta_P conditioning signal, so pin it too.
     dev = target.device.type
+    wide = torch.promote_types(target.dtype, torch.float32)
     with torch.autocast(device_type=dev, enabled=False):
-        delta = target.float() - current.float()
-        c32 = cell.float()
+        delta = target.to(wide) - current.to(wide)
+        c32 = cell.to(wide)
         frac = delta @ torch.linalg.inv(c32)
         frac = frac - torch.round(frac)
         out = frac @ c32
