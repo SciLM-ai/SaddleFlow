@@ -309,7 +309,12 @@ def test_fused_parity_copies_match_eager(monkeypatch, switches):
     assert rel(v, v_ref) < 1e-5 and rel(p, p_ref) < 1e-5
     assert g.keys() == g_ref.keys()
     worst = max((rel(g[n], g_ref[n]), n) for n in g if g_ref[n].norm() > 0)
-    assert worst[0] < 1e-4, worst
+    flat = lambda d: torch.cat([d[n].flatten() for n in g_ref])  # noqa: E731
+    assert rel(flat(g), flat(g_ref)) < 1e-5
+    # with the parity switches a few small gradients (those built only from pseudo features, e.g. the head's
+    # weight_p and gate_proj_own_p) sit at float32's reproducibility floor: two identical eager runs already differ
+    # by ~1e-3 on them (CPU), so per tensor only a gross mismatch is checked
+    assert worst[0] < (1e-2 if switches else 1e-4), worst
 
 
 # ---------------------------------------------------------------- pseudo experts (pseudo_num_experts)
