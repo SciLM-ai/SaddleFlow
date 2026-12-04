@@ -4,19 +4,19 @@
 pretrained UMA backbone (`uma-m-1p1`: a run from base UMA-M, as FM1 started, where the FiLM and head start fresh, so
 only the backbone is compared). Each START:CP arm is built as train.py builds it:
 
-    cls:CP          linear-only uma_o3 (no nonlinearity switches), the conv_layer_separation start
+    w2_routed:CP    linear-only uma_o3 (no nonlinearity switches), the w2_routed start
     zero:CP         full uma_o3 (parity gate, paired activation and norm, stock-form FiLM, parity head), W2 dropped
     symmetrised:CP  full uma_o3 at the mirror-averaged stock model, truncated to CP pseudo channels (exact at 128)
 
 With h the stock backbone, I the inversion and D(I) = (-1)^l, the mirror average is e = (h(x) + D(I) h(I x)) / 2 with
 odd part o = (h(x) - D(I) h(I x)) / 2, and for a release v_avg = (v(x) - v(I x)) / 2. Per arm and structure:
     vs_e         |h_arm - e| / |e|              vs_cls      |h_arm - h_cls| / |h_cls| (h_cls: stock with conv-layer
-    pseudo_vs_o  |p_arm - o[:CP]| / |o[:CP]|                separation, fairchem's classes; the cls arm must be 0)
-    captured     1 - vs_e^2 / vs_e(cls)^2: the part of e the arm keeps (cls 0, symmetrised:128 1)
+    pseudo_vs_o  |p_arm - o[:CP]| / |o[:CP]|                separation, fairchem's classes; the w2_routed arm must be 0)
+    captured     1 - vs_e^2 / vs_e(cls)^2: the part of e the arm keeps (w2_routed 0, symmetrised:128 1)
     release only: vs_v_avg, captured_v (the same for the velocity) and vs_stock_v.
 
     python examples/MaterialsSaddles/check_starts.py --stock uma-m-1p1 --out <dir> \\
-        --arms cls:32 symmetrised:32 symmetrised:48 symmetrised:128
+        --arms w2_routed:32 symmetrised:32 symmetrised:48 symmetrised:128
 
 Structures: --n-al Al(100) + adatom records (task oc20) and --n-other records of a MaterialsSaddles test shard
 (mp20bat, task omat), each its endpoint plus 0.3 A noise on the mobile atoms at flow time --t, flagged on the atoms
@@ -40,20 +40,19 @@ from saddleflow.data import TrajTripletDataset
 from saddleflow.data.materials_saddles_dataset import MaterialsSaddlesDataset
 from saddleflow.data.transforms import wrap_positions
 from saddleflow.flow.matching import build_atomic_data
-from saddleflow.models.uma_o3.from_stock import load_stock_state
+from saddleflow.models.uma_o3.from_stock import PSEUDO_STARTS, load_stock_state
 from saddleflow.pretrained import SaddleFlow
 from saddleflow.utils.backbone import load_uma_backbone, uma_backbone_config
 
 REPO = Path(__file__).resolve().parents[2]
 SWITCHES = {"pseudo_gate": "parity", "pseudo_scalar_act": "pair", "pseudo_norm": "pair"}
-STARTS = {"cls": "conv_layer_separation", "zero": "zero", "symmetrised": "symmetrised"}
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stock", default="SciLM/SaddleFlow@fm2",
                    help="a release (Hub repo@revision or directory) or a UMA backbone name (uma-m-1p1)")
-    p.add_argument("--arms", nargs="+", default=["cls:32", "symmetrised:32", "symmetrised:48", "symmetrised:128"],
+    p.add_argument("--arms", nargs="+", default=["w2_routed:32", "symmetrised:32", "symmetrised:48", "symmetrised:128"],
                    metavar="START:CP")
     p.add_argument("--al-traj", default=str(REPO / "examples/Al_adatom/al_triplets.traj"))
     p.add_argument("--other-glob", default="/bigtemp/gqs7zr/saddleflow/MaterialsSaddles/mp20bat/test/*.aselmdb")
@@ -123,7 +122,7 @@ def load_stock(name):
 
 def arm_config(config, start, cp):
     o3 = {**config["backbone"], "pseudo_channels": cp, "pseudo_hidden_channels": config["backbone"]["hidden_channels"]}
-    if start == "conv_layer_separation":
+    if start == "w2_routed":
         return {**config, "backbone": o3}
     return {**config, "backbone": {**o3, **SWITCHES}, "pseudo_film_l0": "none", "head_pseudo": True}
 
@@ -158,7 +157,9 @@ def main():
     summary = {"stock": args.stock, "bare_backbone": bare, "t": args.t, "seed": args.seed, "dtype": str(dt),
                "median_odd_fraction": float(odd), "arms": {}}
     for arm in args.arms:
-        start, cp = STARTS[arm.split(":")[0]], int(arm.split(":")[1])
+        start, cp = arm.split(":")[0], int(arm.split(":")[1])
+        if start not in PSEUDO_STARTS:
+            raise SystemExit(f"{arm}: the start must be one of {PSEUDO_STARTS}")
         torch.manual_seed(1)                                   # the zero start keeps random readers
         model = SaddleFlow(arm_config(stock.config, start, cp)).to(dt)
         load_stock_state(model, state, pseudo_start=start, backbone_only=bare)
@@ -170,7 +171,7 @@ def main():
                 f = refs[name]
                 row = {"name": name, "vs_e": rel(h, f["e"]), "vs_cls": rel(h, f["h_cls"])}
                 row["captured"] = 1 - (row["vs_e"] / rel(f["h_cls"], f["e"])) ** 2
-                if start != "conv_layer_separation":
+                if start != "w2_routed":
                     row["pseudo_vs_o"] = rel(p, f["o"][..., :cp])
                 if not bare:
                     row["vs_v_avg"], row["vs_stock_v"] = rel(v, f["v_avg"]), rel(v, f["v"])

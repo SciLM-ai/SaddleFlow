@@ -8,7 +8,7 @@ pseudo_start="zero" (LoRA-style). Stock W2 is dropped: the ordinary stream start
     new pseudo weights keep their random initialisation, except the writers (`zero_pseudo_writers`), which start at
     zero so that nothing pseudo reaches the ordinary stream or the per-atom pseudo channels until training moves them.
 
-pseudo_start="conv_layer_separation". Stock W2 is routed through the hidden pseudo channels: conv1's W2 goes into
+pseudo_start="w2_routed". Stock W2 is routed through the hidden pseudo channels: conv1's W2 goes into
     W2_op (ordinary -> hidden pseudo, i W2 z) and conv2's W2 into W2_po (hidden pseudo -> ordinary), and the hidden
     pseudo channels get conv1's stock gates. Each edge message is then V1 g W1 z + i V2 g i W2 z = [V1 g W1 - V2 g W2] z,
     the message of conv-layer separation (saddleflow.models.conv_layer_separation), so the model starts as the stock
@@ -55,7 +55,7 @@ from .nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2
 from .nn.pseudo_experts import ParityMOLE
 from .nn.so2_layers import SO2_Convolution, SO2_m_Conv
 
-PSEUDO_STARTS = ("zero", "conv_layer_separation", "symmetrised")
+PSEUDO_STARTS = ("zero", "w2_routed", "symmetrised")
 
 
 def _weight(layer: nn.Module) -> torch.Tensor:
@@ -149,7 +149,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
                      backbone_only: bool = False) -> dict[str, list[str]]:
     """Load the stock state dict `stock` (same key names as `model` with pseudo_channels = 0) into `model`.
 
-    pseudo_start: "zero", "conv_layer_separation" or "symmetrised" (module docstring).
+    pseudo_start: "zero", "w2_routed" or "symmetrised" (module docstring).
     norm_compensation: the RMS statistic of every joint norm (pseudo_norm="joint") runs over ordinary and pseudo
         channels, so with zero pseudo channels it is smaller than the stock one by C / (C + Cp); scaling the ordinary
         norm weights by sqrt(C / (C + Cp)) makes the loaded model start exactly as described above. Paired norms
@@ -167,7 +167,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
     if symmetrised:              # the separation mapping (stock W2 in W2_op / W2_po, stock gates on pseudo), then ties
         _check_symmetrised(model, backbone_only)
         norm_compensation, zero_writers = False, False
-    separated = pseudo_start in ("conv_layer_separation", "symmetrised")
+    separated = pseudo_start in ("w2_routed", "symmetrised")
     target = model.state_dict(keep_vars=True)      # every name of every saved tensor (shared ones repeat)
     report = {"copied": [], "ordinary_rows": [], "w2_dropped": [], "w2_moved": [], "new": [], "zeroed_writers": []}
     done: set[int] = set()             # id() of target tensors already written (shared tensors have several names)

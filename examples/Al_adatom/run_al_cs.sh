@@ -77,7 +77,7 @@ arm_args() {    # arm -> ARGS
     ARGS=(--init "$FM2" --num-epochs $EPOCHS --batch-size $BATCH --seed $TRAIN_SEED)
     case "$1" in
         pseudo16_from_separation)
-            ARGS+=(--pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start conv_layer_separation) ;;
+            ARGS+=(--pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start w2_routed) ;;
         pseudo[0-9]*_zero|pseudo[0-9]*_symmetrised)
             ARGS+=(--pseudo-channels "$(arm_cp "$1")" "${SWITCHES[@]}" --pseudo-start "${1#*_}") ;;
         *) echo "unknown arm $1" >&2; exit 1 ;;
@@ -90,7 +90,7 @@ check_release() {   # arm, release directory
     case "$1" in
         pseudo16_from_separation)
             release_has "$2" '"pseudo_channels": 16'; release_has "$2" '"pseudo_hidden_channels": 128'
-            release_has "$2" '"pseudo_start": "conv_layer_separation"' ;;
+            release_has "$2" '"pseudo_start": "w2_routed"' ;;
         pseudo[0-9]*_zero|pseudo[0-9]*_symmetrised)
             release_has "$2" "\"pseudo_channels\": $(arm_cp "$1")"; release_has "$2" '"pseudo_hidden_channels": 128'
             release_has "$2" "\"pseudo_start\": \"${1#*_}\""

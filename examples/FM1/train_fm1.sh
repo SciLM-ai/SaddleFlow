@@ -29,7 +29,7 @@ O3="--pseudo-channels ${PSEUDO_CHANNELS:-32} --pseudo-hidden-channels ${PSEUDO_H
 case "$MODEL" in
   fm1)                MODEL_ARGS="" ;;
   fm_conv_separation) MODEL_ARGS="--conv-layer-separation" ;;
-  fm_o3)              MODEL_ARGS="$O3 --pseudo-start conv_layer_separation" ;;
+  fm_o3)              MODEL_ARGS="$O3 --pseudo-start w2_routed" ;;
   fm_o3_adv)          MODEL_ARGS="$O3 --pseudo-start symmetrised --pseudo-gate parity --pseudo-scalar-act pair"
                       MODEL_ARGS+=" --pseudo-norm pair --pseudo-film-l0 none --head-pseudo" ;;
   *) echo "MODEL must be fm1, fm_conv_separation, fm_o3 or fm_o3_adv, not $MODEL"; exit 1 ;;

@@ -64,7 +64,7 @@ MODEL=fm_o3 MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/t
 MODEL=fm_conv_separation MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_fm2.sh
 ```
 
-`fm_o3` takes `PSEUDO_CHANNELS` (32), `PSEUDO_HIDDEN_CHANNELS` (128), `PSEUDO_START` (`conv_layer_separation`, which
+`fm_o3` takes `PSEUDO_CHANNELS` (32), `PSEUDO_HIDDEN_CHANNELS` (128), `PSEUDO_START` (`w2_routed`, which
 needs `PSEUDO_HIDDEN_CHANNELS=128` and starts as FM2 with conv-layer separation, or `zero`, which starts as FM2 without
 W2) and `PSEUDO_NUM_EXPERTS` (unset: the ordinary weights' 32 experts; set only with `PSEUDO_START=zero`). On Al, 64/64
 from zero is the pseudo64 arm and 16/128 from `conv_layer_separation` the pseudo16_from_separation arm. Every start is

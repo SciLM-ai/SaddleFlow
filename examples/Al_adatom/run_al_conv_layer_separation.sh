@@ -8,7 +8,7 @@
 #                            (--pseudo-channels 64; saddleflow/models/uma_o3); not in ARMS, submit it with ARM=pseudo64
 #     pseudo16_from_separation  uma_o3 with 16 pseudo channels and 128 pseudo hidden channels, started exactly at FM2
 #                            with conv-layer separation (FM2's W2 routed through the hidden pseudo channels;
-#                            --pseudo-start conv_layer_separation); not in ARMS either
+#                            --pseudo-start w2_routed); not in ARMS either
 # Both fine-tunes train on all 353 triplets (no held-out set): the test is recall of those saddles from the minimum.
 #
 # Each model is sampled with sample.py from the minimum, with the same seed, so the same noise draws:
@@ -83,7 +83,7 @@ arm_args() {    # arm -> ARGS
         conv_layer_separation) ARGS+=(--conv-layer-separation) ;;
         pseudo64) ARGS+=(--pseudo-channels 64 --pseudo-hidden-channels 64) ;;
         pseudo16_from_separation)
-            ARGS+=(--pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start conv_layer_separation) ;;
+            ARGS+=(--pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start w2_routed) ;;
         *) echo "unknown arm $1" >&2; exit 1 ;;
     esac
 }
@@ -95,7 +95,7 @@ check_release() {
         pseudo64) release_has "$2" '"pseudo_channels": 64' ;;
         pseudo16_from_separation)
             release_has "$2" '"pseudo_channels": 16'; release_has "$2" '"pseudo_hidden_channels": 128'
-            release_has "$2" '"pseudo_start": "conv_layer_separation"' ;;
+            release_has "$2" '"pseudo_start": "w2_routed"' ;;
     esac
     local want=false
     [ "$1" = conv_layer_separation ] && want=true

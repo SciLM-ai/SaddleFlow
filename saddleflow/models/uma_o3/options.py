@@ -16,9 +16,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                         "backbone")
     p.add_argument("--pseudo-hidden-channels", type=int, default=None,
                    help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
-    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation", "symmetrised"), default="zero",
+    p.add_argument("--pseudo-start", choices=("zero", "w2_routed", "symmetrised"), default="zero",
                    help="where the stock W2 goes: dropped (zero: the stock model without W2), into the hidden pseudo "
-                        "channels (conv_layer_separation: the stock model with conv-layer separation), or symmetrised "
+                        "channels (w2_routed: the stock model with conv-layer separation), or symmetrised "
                         "(the mirror-averaged stock model, exact with --pseudo-channels equal to the stock width and "
                         "truncated below). The last two need --pseudo-hidden-channels equal to the stock hidden width "
                         "(128 for UMA-M); symmetrised also needs --pseudo-gate parity, --pseudo-scalar-act pair, "

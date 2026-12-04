@@ -10,7 +10,7 @@
 #                         mirror-commuting part, so the model is mirror-equivariant; same weights, no new parameters.
 #     fm_o3               the uma_o3 backbone with pseudo (mirror-odd) channels (train.py --pseudo-channels): FM2's
 #                         weights in the ordinary channels, FM2's W2 routed through the hidden pseudo channels
-#                         (PSEUDO_START conv_layer_separation, the default) or dropped (zero), the pseudo channels
+#                         (PSEUDO_START w2_routed, the default) or dropped (zero), the pseudo channels
 #                         starting at zero.
 #
 # usage:  OUT=<output dir> [PY=python] [GPUS_PER_NODE=1] [MODEL=fm2|fm_conv_separation|fm_o3] [INIT=<release dir>] \
@@ -20,11 +20,11 @@
 #                terms and log in)
 #   MAX_STEPS    stop after N optimizer steps instead of one epoch (warmup, cosine horizon and EMA window follow it)
 #   EXTRA_ARGS   more train.py arguments, appended last (a repeated option takes the last value)
-#   fm_o3 only:  PSEUDO_CHANNELS (32), PSEUDO_HIDDEN_CHANNELS (128), PSEUDO_START (conv_layer_separation, which needs
+#   fm_o3 only:  PSEUDO_CHANNELS (32), PSEUDO_HIDDEN_CHANNELS (128), PSEUDO_START (w2_routed, which needs
 #                PSEUDO_HIDDEN_CHANNELS=128 and the ordinary experts, so the start is FM2 with conv-layer separation |
 #                zero, FM2 without W2), PSEUDO_NUM_EXPERTS (unset: the ordinary weights' 32 experts; 0 one shared
 #                weight; K their own K experts and router; needs PSEUDO_START=zero). 64/64 from zero is the Al pseudo64
-#                arm and 16/128 from conv_layer_separation the Al pseudo16_from_separation arm.
+#                arm and 16/128 from w2_routed the Al pseudo16_from_separation arm.
 # Data: the MaterialsSaddles v2 release under $MATERIALSSADDLES_ROOT (examples/MaterialsSaddles/data_prep.py).
 # Export a checkpoint for SaddleFlow.from_pretrained with examples/MaterialsSaddles/export_pretrained.py.
 set -euo pipefail
@@ -41,7 +41,7 @@ case "$MODEL" in
   fm2)                MODEL_ARGS=""; INIT=${INIT:-${FM1:-}}; REVISION=$FM1_REVISION ;;
   fm_conv_separation) MODEL_ARGS="--conv-layer-separation"; REVISION=$FM2_REVISION ;;
   fm_o3)              MODEL_ARGS="--pseudo-channels ${PSEUDO_CHANNELS:-32} --pseudo-hidden-channels ${PSEUDO_HIDDEN_CHANNELS:-128}"
-                      MODEL_ARGS+=" --pseudo-start ${PSEUDO_START:-conv_layer_separation}"
+                      MODEL_ARGS+=" --pseudo-start ${PSEUDO_START:-w2_routed}"
                       if [ -n "${PSEUDO_NUM_EXPERTS:-}" ]; then MODEL_ARGS+=" --pseudo-num-experts $PSEUDO_NUM_EXPERTS"; fi
                       REVISION=$FM2_REVISION ;;
   *) echo "MODEL must be fm2, fm_conv_separation or fm_o3, not $MODEL"; exit 1 ;;

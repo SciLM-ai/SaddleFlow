@@ -15,12 +15,12 @@ starting weights are the released FM2 (Hugging Face SciLM/SaddleFlow, revision f
     python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_separated --conv-layer-separation
     python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_pseudo64 --pseudo-channels 64
     python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_pseudo16_from_separation \
-        --pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start conv_layer_separation
+        --pseudo-channels 16 --pseudo-hidden-channels 128 --pseudo-start w2_routed
 
 With --pseudo-channels the backbone is the mirror-equivariant UMA copy with pseudo (mirror-odd) channels
 (saddleflow.models.uma_o3). FM2's W1 goes into its ordinary channels; FM2's ordinary-to-ordinary quarter-turn W2,
 which that design forbids, is dropped (--pseudo-start zero: the start is FM2 without W2) or routed through the hidden
-pseudo channels (--pseudo-start conv_layer_separation: the start is FM2 with conv-layer separation; needs
+pseudo channels (--pseudo-start w2_routed: the start is FM2 with conv-layer separation; needs
 --pseudo-hidden-channels 128). The other pseudo weights start random, except the ones that write pseudo features into
 the per-atom channels, which start at zero (saddleflow.models.uma_o3.from_stock). --pseudo-num-experts gives the
 pseudo weights experts of their own (0: one shared weight; K: K experts with their own router), independent of FM2's
