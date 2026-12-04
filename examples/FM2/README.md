@@ -53,15 +53,15 @@ the pretrained UMA-M-1.1 backbone (the paper command in the repository's top-lev
 The same recipe runs on two mirror-equivariant backbones, chosen with `MODEL` (`train_fm2.sh` defaults to `fm2`). Each
 is a fine-tune that starts from FM2 by default (`INIT=<release dir>` changes that, e.g. to FM1):
 
-| model | script | backbone | start |
-|---|---|---|---|
-| `fm2` | `train_fm2.sh` | stock UMA-M-1.1 | FM1 |
-| `fm_conv_separation` | `train_conv_separation.sh` | conv-layer separation (`train.py --conv-layer-separation`): every edge message keeps only its mirror-commuting part; same weights, no new parameters | FM2 |
-| `fm_o3` | `train_o3.sh` | uma_o3 with pseudo (mirror-odd) channels (`train.py --pseudo-channels`): FM2's weights in the ordinary channels, its W2 routed through the hidden pseudo channels, the pseudo channels starting at zero | FM2 |
+| `MODEL` | backbone | start |
+|---|---|---|
+| `fm2` (default) | stock UMA-M-1.1 | FM1 |
+| `fm_conv_separation` | conv-layer separation (`train.py --conv-layer-separation`): every edge message keeps only its mirror-commuting part; same weights, no new parameters | FM2 |
+| `fm_o3` | uma_o3 with pseudo (mirror-odd) channels (`train.py --pseudo-channels`): FM2's weights in the ordinary channels, its W2 routed through the hidden pseudo channels, the pseudo channels starting at zero | FM2 |
 
 ```bash
-MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_o3.sh
-MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_conv_separation.sh
+MODEL=fm_o3 MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_fm2.sh
+MODEL=fm_conv_separation MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM2/train_fm2.sh
 ```
 
 `fm_o3` takes `PSEUDO_CHANNELS` (32), `PSEUDO_HIDDEN_CHANNELS` (128), `PSEUDO_START` (`conv_layer_separation`, which

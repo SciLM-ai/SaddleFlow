@@ -187,6 +187,7 @@ def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> 
     backbone = TimeFiLMBackbone(
         raw_backbone, inject_block_indices=inject_blocks, inject_force=inject_force, inject_flag=inject_flag,
         conv_layer_separation=bool(extras.get("conv_layer_separation", False)),
+        pseudo_film_l0=extras.get("pseudo_film_l0") or "scale",
     ).to(device)
     attn = GlobalAttn(
         sphere_channels=sc, lmax=lmax,
@@ -208,6 +209,9 @@ def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> 
         x_input_channel_factor=x_input_factor,
         endpoint_n_layers_per_side=n_ep_layers,
         energy_conditioning=energy_cond,
+        head_pseudo=bool(extras.get("head_pseudo", False)),
+        pseudo_channels=int((o3_cfg or {}).get("pseudo_channels", 0)),
+        pseudo_scalar_act=(o3_cfg or {}).get("pseudo_scalar_act", "odd"),
     ).to(device)
     if force_C > 0 or energy_cond:   # energy conditioning needs the UMA energy head too
         force_head, force_tasks = load_uma_force_head(backbone_name, device=device)

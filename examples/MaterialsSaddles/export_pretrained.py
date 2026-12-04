@@ -16,22 +16,14 @@ import json
 import sys
 from pathlib import Path
 
-import torch
 from safetensors.torch import save_file
+
+from saddleflow.utils.backbone import uma_backbone_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_full_testset_K10 import load_model  # noqa: E402
 
 INFERENCE = {"sigma": 0.3, "passes": 5, "steps": 4}
-
-
-def uma_backbone_config(name: str) -> dict:
-    """The backbone section of a UMA checkpoint's model config, without the class path."""
-    from fairchem.core.calculate.pretrained_mlip import pretrained_checkpoint_path_from_name
-
-    ckpt = torch.load(pretrained_checkpoint_path_from_name(name), map_location="cpu", weights_only=False)
-    cfg = {k: v for k, v in dict(ckpt.model_config["backbone"]).items() if k != "model"}
-    return json.loads(json.dumps(cfg, default=list))
 
 
 def main():
@@ -73,6 +65,12 @@ def main():
         "weights": "live" if a.live else "ema",
         "training_run": Path(a.ckpt).resolve().parent.name,
     }
+    if ex.get("o3_backbone"):
+        # from_pretrained reads these two (the nonlinearity switches are in the backbone settings); pseudo_start
+        # records how training started and is not needed to load
+        config["pseudo_film_l0"] = ex.get("pseudo_film_l0", "scale")
+        config["head_pseudo"] = bool(ex.get("head_pseudo", False))
+        config["pseudo_start"] = ex.get("pseudo_start")
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     n = sum(v.numel() for v in state.values())
     print(f"wrote {out}/model.safetensors ({len(state)} tensors, {n / 1e6:.1f} M parameters) and config.json")

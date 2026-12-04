@@ -12,7 +12,7 @@
 #                               the readers random)
 #     pseudo<Cp>_symmetrised    the same model started at the mirror-averaged FM2, truncated to Cp pseudo channels (the
 #                               odd parts of channels Cp..127 dropped after every layer)
-# The step-0 check (check_symmetrised.py --step0) found no plateau in how much of the mirror-averaged FM2 the truncated
+# The step-0 check (examples/MaterialsSaddles/check_starts.py) found no plateau in how much of the mirror-averaged FM2 the truncated
 # start keeps (Cp 32/48/64/96: 24/31/44/70 %), so Cp is chosen by cost: 32 (1.96 B trainable; 64: 2.31 B).
 #
 # What runs (each stage of a chain waits for the one before):

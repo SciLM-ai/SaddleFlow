@@ -91,22 +91,16 @@ class SaddleFlow(nn.Module):
         head_pseudo = bool(config.get("head_pseudo", False))
         self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
                                           depth=int(config["head_depth"]), head_pseudo=head_pseudo,
-                                          pseudo_channels=getattr(raw, "pseudo_channels", 0) if head_pseudo else 0,
+                                          pseudo_channels=getattr(raw, "pseudo_channels", 0),
                                           pseudo_scalar_act=config["backbone"].get("pseudo_scalar_act", "odd"))
         self.eval()
 
     @classmethod
     def from_pretrained(cls, repo_id_or_path: str = DEFAULT_REPO, *, revision: str | None = None,
                         device: str | torch.device | None = None, token: str | bool | None = None,
-                        cache_dir: str | None = None, add_parity_gate: bool = False) -> SaddleFlow:
+                        cache_dir: str | None = None) -> SaddleFlow:
         """Build the model from a Hub repository (default `SciLM/SaddleFlow`) or a local directory
-        holding `config.json` and `model.safetensors`.
-
-        add_parity_gate: load a uma_o3 release saved without the pseudoscalar gate into a model with it
-        (pseudo_gate="parity"). The gate's weights (`fc_m0_p_gate`, `scalar_mlp_p`) are the only keys allowed to be
-        missing and stay at their zero initialisation, so the loaded model computes what the release does. The other
-        switches keep the release's values: its per-atom pseudo channels are not zero, so turning on the paired forms
-        would change its function."""
+        holding `config.json` and `model.safetensors`."""
         from safetensors.torch import load_file
 
         path = Path(repo_id_or_path)
@@ -117,12 +111,7 @@ class SaddleFlow(nn.Module):
             kw = {"revision": revision, "token": token, "cache_dir": cache_dir}
             cfg_file = hf_hub_download(repo_id_or_path, CONFIG_NAME, **kw)
             w_file = hf_hub_download(repo_id_or_path, WEIGHTS_NAME, **kw)
-        config = json.loads(Path(cfg_file).read_text())
-        if add_parity_gate:
-            if config["backbone"].get("pseudo_channels", 0) <= 0:
-                raise ValueError("add_parity_gate needs a uma_o3 release (pseudo_channels > 0)")
-            config["backbone"] = {**config["backbone"], "pseudo_gate": "parity"}
-        model = cls(config)
+        model = cls(json.loads(Path(cfg_file).read_text()))
         state = load_file(str(w_file))
         if any(".fc_p." in k for k in state):
             # a uma_o3 release saved before the merged layout of its SO(2) convolutions
@@ -133,8 +122,6 @@ class SaddleFlow(nn.Module):
             raise RuntimeError(f"unexpected keys in {w_file}: {unexpected[:5]}")
         # The time-FiLM wrapper keeps a `film` alias of its last FiLM; nothing else may be missing.
         missing = [k for k in missing if not k.startswith("backbone.film.")]
-        if add_parity_gate:         # the new gate weights, left at zero (the function is the release's)
-            missing = [k for k in missing if not any(f".{n}." in k for n in ("fc_m0_p_gate", "scalar_mlp_p"))]
         if missing:
             raise RuntimeError(f"missing keys in {w_file}: {missing[:5]}")
         if device is None:

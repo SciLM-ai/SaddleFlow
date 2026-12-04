@@ -150,6 +150,7 @@ from saddleflow.flow import FlowMatchingConfig, FlowMatchingLoss
 from saddleflow.models import EigenmodeHead, GlobalAttn, VelocityHead
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone
 from saddleflow.utils import TrainingConfig, load_uma_backbone, train
+from saddleflow.models.uma_o3 import options as uma_o3_options
 
 
 def parse_args():
@@ -445,24 +446,10 @@ def parse_args():
                         "edge message keeps only its mirror-commuting part: mirror-equivariant by construction, no new "
                         "parameters (saddleflow.models.conv_layer_separation; built by TimeFiLMBackbone, needs "
                         "--early-time-film). Excludes --parity-even")
-    p.add_argument("--pseudo-channels", type=int, default=0,
-                   help="uma_o3 backbone (saddleflow.models.uma_o3): this many pseudo (mirror-odd) channels next to "
-                        "the ordinary ones; 0 = the stock UMA backbone. Needs --init-weights with a release directory "
-                        "(config.json + model.safetensors, e.g. FM1 or FM2): its backbone settings build the model "
-                        "(also when resuming) and, on a fresh start, its weights go into the ordinary channels "
-                        "(saddleflow.models.uma_o3.from_stock). Excludes --conv-layer-separation and --parity-even")
-    p.add_argument("--pseudo-hidden-channels", type=int, default=None,
-                   help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
-    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation"), default="zero",
-                   help="where the stock W2 goes: dropped (zero: the start is the stock model without W2) or into the "
-                        "hidden pseudo channels (the start is the stock model with conv-layer separation; needs "
-                        "--pseudo-hidden-channels equal to the hidden width, 128 for UMA-M)")
-    p.add_argument("--pseudo-num-experts", type=int, default=None,
-                   help="experts of the weights that touch a pseudo channel: 0 one shared weight, K > 0 K experts with "
-                        "their own router (trained); default: the same experts as the ordinary weights")
-    p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
-                   help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly the stock "
-                        "model (the norms' RMS runs over both kinds of channels)")
+    # uma_o3 (saddleflow.models.uma_o3.options). Excludes --conv-layer-separation and --parity-even. Starts from the
+    # release given with --init-weights, or without it from the pretrained --backbone (base UMA-M, as FM1 started:
+    # the start applies to the backbone, the time-FiLM and head start fresh)
+    uma_o3_options.add_arguments(p)
     p.add_argument("--align-com", action="store_true",
                    help="systems without fixed atoms: remove the saddle's and partner's rigid drift from the start")
 
@@ -737,8 +724,7 @@ def main():
 
     pseudo = args.pseudo_channels > 0
     o3_cfg = None
-    if args.pseudo_num_experts is not None and not pseudo:
-        raise SystemExit("--pseudo-num-experts needs --pseudo-channels")
+    switches = uma_o3_options.switches(args)
     if pseudo:
         for _flag, _on in (("--conv-layer-separation", args.conv_layer_separation),
                            ("--parity-even", args.parity_even), ("--backbone-shape", bool(args.backbone_shape)),
@@ -749,18 +735,24 @@ def main():
         if not args.unfreeze_uma_all:
             raise SystemExit("--pseudo-channels needs --unfreeze-uma-all: the pseudo weights of a frozen block never train")
         _init = Path(args.init_weights) if args.init_weights else None
-        if _init is None or not (_init / "config.json").is_file() or not (_init / "model.safetensors").is_file():
-            raise SystemExit("--pseudo-channels needs --init-weights <release directory with config.json and "
-                             "model.safetensors> (e.g. FM1 or FM2): its backbone settings build the uma_o3 backbone, "
-                             "also when resuming")
-        _init_cfg = json.loads((_init / "config.json").read_text())
-        if _init_cfg.get("backbone_name") != args.backbone:
-            raise SystemExit(f"--init-weights is a {_init_cfg.get('backbone_name')} model, --backbone {args.backbone}")
+        if _init is None:
+            # the pretrained --backbone itself (base UMA-M): its checkpoint's settings, also when resuming
+            from saddleflow.utils.backbone import uma_backbone_config
+            _init_cfg = {"backbone_name": args.backbone, "backbone": uma_backbone_config(args.backbone)}
+        else:
+            if not (_init / "config.json").is_file() or not (_init / "model.safetensors").is_file():
+                raise SystemExit("--pseudo-channels with --init-weights needs a release directory with config.json "
+                                 "and model.safetensors (e.g. FM1 or FM2): its backbone settings build the uma_o3 "
+                                 "backbone, also when resuming; leave --init-weights out to start from --backbone")
+            _init_cfg = json.loads((_init / "config.json").read_text())
+            if _init_cfg.get("backbone_name") != args.backbone:
+                raise SystemExit(f"--init-weights is a {_init_cfg.get('backbone_name')} model, "
+                                 f"--backbone {args.backbone}")
         from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
         from saddleflow.models.uma_o3.from_stock import o3_backbone_config
         from saddleflow.pretrained import _INFERENCE_OVERRIDES
-        o3_cfg = o3_backbone_config(_init_cfg["backbone"], args.pseudo_channels, args.pseudo_hidden_channels,
-                                    args.pseudo_num_experts)
+        o3_cfg = {**o3_backbone_config(_init_cfg["backbone"], args.pseudo_channels, args.pseudo_hidden_channels,
+                                       args.pseudo_num_experts), **switches}
         # the settings the stock backbone gets from fairchem's inference path (load_uma_backbone), as in the Al
         # fine-tune and SaddleFlow.from_pretrained
         raw_backbone = O3Backbone(**{**o3_cfg, **_INFERENCE_OVERRIDES}).to(args.device)
@@ -770,9 +762,8 @@ def main():
         if args.unfreeze_uma_last:
             for _p in raw_backbone.blocks[-1].parameters():
                 _p.requires_grad_(True)
-        print(f"[train] uma_o3 backbone: {args.backbone} settings from {_init}, pseudo {o3_cfg['pseudo_channels']}, "
-              f"pseudo hidden {o3_cfg['pseudo_hidden_channels']}, pseudo experts "
-              f"{'shared with the ordinary weights' if args.pseudo_num_experts is None else args.pseudo_num_experts}")
+        print(f"[train] {uma_o3_options.describe(args)}; {args.backbone} settings from "
+              f"{_init or 'its pretrained checkpoint'}")
     elif args.backbone_shape:
         from saddleflow.utils.backbone import build_uma_backbone_custom
         _dl = sorted({(args.task_name_map or {}).get(x, x) for x in (args.subsets or ["oc22"])}) \
@@ -836,7 +827,7 @@ def main():
         backbone = TimeFiLMBackbone(
             raw_backbone, inject_block_indices=inject_idx,
             inject_force=args.force_film, inject_flag=args.inject_flag,
-            conv_layer_separation=args.conv_layer_separation,
+            conv_layer_separation=args.conv_layer_separation, pseudo_film_l0=args.pseudo_film_l0,
         ).to(args.device)
         from saddleflow.models.conv_layer_separation import check_mode
         print(f"[train] backbone wrapped with TimeFiLMBackbone — time-FiLM "
@@ -881,6 +872,8 @@ def main():
         dimer_force_channels=head_dimer_C,
         x_input_channel_factor=x_input_factor,
         endpoint_n_layers_per_side=n_ep_layers,
+        head_pseudo=args.head_pseudo, pseudo_channels=args.pseudo_channels,
+        pseudo_scalar_act=args.pseudo_scalar_act,
     ).to(args.device)
     if args.force_residual and not args.inject_force:
         raise SystemExit("--force-residual requires --inject-force")
@@ -1044,11 +1037,19 @@ def main():
         # hidden pseudo channels by --pseudo-start); the pseudo writers start at zero, so the start is the stock model
         # (without W2, or with conv-layer separation) and the per-atom pseudo channels start exactly at zero. A resume
         # skips this: the checkpoint holds every weight.
-        from safetensors.torch import load_file as _load_st
         from saddleflow.models.uma_o3.from_stock import load_stock_state
-        _report = load_stock_state(loss_module, _load_st(str(Path(args.init_weights) / "model.safetensors")),
-                                   pseudo_start=args.pseudo_start, norm_compensation=args.pseudo_norm_compensation)
-        print(f"[train] uma_o3 start {args.pseudo_start} from {args.init_weights}: "
+        if args.init_weights:
+            from safetensors.torch import load_file as _load_st
+            _stock = _load_st(str(Path(args.init_weights) / "model.safetensors"))
+        else:
+            # base --backbone: its weights under the backbone's names; the FiLM and head keep their init
+            _stock = {f"backbone.backbone.{k}": v for k, v in
+                      load_uma_backbone(args.backbone, device="cpu", freeze=True, eval_mode=True).state_dict().items()}
+        _report = load_stock_state(loss_module, _stock, pseudo_start=args.pseudo_start,
+                                   norm_compensation=args.pseudo_norm_compensation,
+                                   backbone_only=not args.init_weights)
+        del _stock
+        print(f"[train] uma_o3 start {args.pseudo_start} from {args.init_weights or args.backbone}: "
               + ", ".join(f"{len(v)} {k}" for k, v in _report.items()))
         _new_backbone = [k for k in _report["new"] if k.startswith("backbone.backbone.")]
         _params = dict(loss_module.named_parameters())
@@ -1142,6 +1143,7 @@ def main():
             "pseudo_start": args.pseudo_start if pseudo else None,
             "pseudo_num_experts": args.pseudo_num_experts,
             "pseudo_norm_compensation": bool(args.pseudo_norm_compensation) if pseudo else None,
+            **switches, "pseudo_film_l0": args.pseudo_film_l0, "head_pseudo": bool(args.head_pseudo),
             "o3_backbone": o3_cfg,
             "limit_triplets": args.limit_triplets,
             "dataset": f"MaterialsSaddles ({','.join(subsets)})",

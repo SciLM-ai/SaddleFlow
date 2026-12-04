@@ -179,7 +179,7 @@ class VelocityHead(nn.Module):
         pseudo_scalar_act: str = "odd",
     ):
         """head_pseudo: also read the backbone's pseudo channels (`x_pseudo` in forward, l <= 1, pseudo_channels of
-        them) and carry [ordinary | pseudo] through the layers: pseudo l = 0 untouched by time and pseudo l = 1 scaled
+        them: the backbone's width, ignored without head_pseudo) and carry [ordinary | pseudo] through the layers: pseudo l = 0 untouched by time and pseudo l = 1 scaled
         by (1 + time_scale_p(t)) (the stock FiLM form), SO3_Linear with pseudo weights and ParityUMAGate (with the
         backbone's pseudo_scalar_act). `final` reads the ordinary channels: it is linear and its bias touches only
         l = 0, so the l = 1 part of the half-sum of the stock head on both mirror images is `final` of the ordinary

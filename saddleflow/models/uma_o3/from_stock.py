@@ -32,6 +32,12 @@ pseudo_start="symmetrised". The model computes the mirror-symmetrised stock mode
 
 The zero and separation starts leave the per-atom pseudo channels exactly at zero. Tensors are matched by name and by
 the module they belong to, never by shape.
+
+backbone_only=True: the stock is a pretrained backbone with no SaddleFlow layers (base UMA-M, as FM1 started), its
+tensors under the model's backbone names. Every start applies to the backbone alone; the time-FiLM and the velocity
+head keep their initialisation, as in a plain run from that backbone (the FiLM is zero, so the identity, and the head
+is new). The symmetrised start then makes the backbone compute the mirror-averaged stock backbone (exact at
+C_p = C, truncated below) and leaves the head, parity head included, untied.
 """
 
 from __future__ import annotations
@@ -139,7 +145,8 @@ def zero_pseudo_writers(module: nn.Module, pseudo_start: str = "zero") -> list[s
 
 @torch.no_grad()
 def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo_start: str = "zero",
-                     norm_compensation: bool = True, zero_writers: bool = True) -> dict[str, list[str]]:
+                     norm_compensation: bool = True, zero_writers: bool = True,
+                     backbone_only: bool = False) -> dict[str, list[str]]:
     """Load the stock state dict `stock` (same key names as `model` with pseudo_channels = 0) into `model`.
 
     pseudo_start: "zero", "conv_layer_separation" or "symmetrised" (module docstring).
@@ -148,6 +155,8 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
         norm weights by sqrt(C / (C + Cp)) makes the loaded model start exactly as described above. Paired norms
         (pseudo_norm="pair") already use the stock statistic and are never compensated. Ignored by "symmetrised".
     zero_writers: zero the pseudo writers (zero_pseudo_writers) after loading. Ignored by "symmetrised".
+    backbone_only: `stock` is a backbone only (module docstring): the time-FiLM and velocity head keep their
+        initialisation and are never tied.
 
     Returns what was done, by kind: copied, ordinary rows of a grown tensor, W2 dropped, W2 moved into the pseudo
     blocks, new (left at their initialisation, at least in part), zeroed writers.
@@ -156,7 +165,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
         raise ValueError(f"pseudo_start {pseudo_start!r}, expected one of {PSEUDO_STARTS}")
     symmetrised = pseudo_start == "symmetrised"
     if symmetrised:              # the separation mapping (stock W2 in W2_op / W2_po, stock gates on pseudo), then ties
-        _check_symmetrised(model)
+        _check_symmetrised(model, backbone_only)
         norm_compensation, zero_writers = False, False
     separated = pseudo_start in ("conv_layer_separation", "symmetrised")
     target = model.state_dict(keep_vars=True)      # every name of every saved tensor (shared ones repeat)
@@ -255,7 +264,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
             pairs = _gate_rows(mod.lmax, mod.hidden_channels, mod.pseudo_hidden_channels)
             for suffix in ("weight", "bias"):
                 copy_rows(f"{pre}scalar_mlp.0.{suffix}", pairs)
-        elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0:
+        elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0 and not backbone_only:
             last = len(mod.mlp) - 1                                       # rows [bias C | scale C | scale_p Cp]
             for suffix in ("weight", "bias"):
                 copy_rows(f"{pre}mlp.{last}.{suffix}", [(0, 0, 2 * mod.channels)])
@@ -285,13 +294,24 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
         raise KeyError(f"stock tensors with no place in the new model: {unused[:5]} ({len(unused)} in all)")
     if zero_writers:
         report["zeroed_writers"] = zero_pseudo_writers(model, pseudo_start)
+    if backbone_only:
+        outside = [k for k in report["copied"] + report["ordinary_rows"] if not _in_backbone(model, k)]
+        if outside:
+            raise KeyError(f"backbone_only: stock tensors outside the backbone: {outside[:5]}")
     if symmetrised:
-        report["tied"] = _tie_pseudo_to_ordinary(model)
+        report["tied"] = _tie_pseudo_to_ordinary(model, backbone_only)
     return report
 
 
-def _check_symmetrised(model: nn.Module) -> None:
-    """The settings pseudo_start="symmetrised" needs (module docstring), with a clear error for each."""
+def _in_backbone(model: nn.Module, key: str) -> bool:
+    """Whether state-dict key `key` of `model` belongs to a uma_o3 eSCNMDBackbone (its blocks, norms, embeddings)."""
+    prefixes = [f"{n}." if n else "" for n, m in model.named_modules() if isinstance(m, eSCNMDBackbone)]
+    return any(key.startswith(p) for p in prefixes)
+
+
+def _check_symmetrised(model: nn.Module, backbone_only: bool = False) -> None:
+    """The settings pseudo_start="symmetrised" needs (module docstring), with a clear error for each. With
+    backbone_only the FiLM and head are not tied, so their settings are free."""
     backbones = [m for m in model.modules() if isinstance(m, eSCNMDBackbone) and m.pseudo_channels > 0]
     if not backbones:
         raise ValueError("pseudo_start='symmetrised' needs a uma_o3 backbone with pseudo channels")
@@ -307,6 +327,8 @@ def _check_symmetrised(model: nn.Module) -> None:
         if bad:
             raise ValueError(f"pseudo_start='symmetrised' needs the pseudo hidden width equal to the ordinary one, shared "
                              f"experts and the parity nonlinearities: {', '.join(f'{k}={need[k][1]!r} (got {v!r})' for k, v in bad.items())}")
+    if backbone_only:
+        return
     for name, mod in model.named_modules():
         if isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0 and mod.pseudo_l0 != "none":
             raise ValueError(f"pseudo_start='symmetrised' needs the stock FiLM form (pseudo_l0='none'): {name}")
@@ -315,7 +337,7 @@ def _check_symmetrised(model: nn.Module) -> None:
 
 
 @torch.no_grad()
-def _tie_pseudo_to_ordinary(model: nn.Module) -> list[str]:
+def _tie_pseudo_to_ordinary(model: nn.Module, backbone_only: bool = False) -> list[str]:
     """pseudo_start="symmetrised", after the separation mapping: set every pseudo tensor to its ordinary twin (module
     docstring). Every source is a tensor of the loaded model, so experts (MOLE `weights`) are tied expert by expert.
     With truncated pseudo channels (Cp < C) each pseudo weight is the leading slice of its twin. Returns the names of
@@ -395,12 +417,12 @@ def _tie_pseudo_to_ordinary(model: nn.Module) -> list[str]:
         elif isinstance(mod, EquivariantRMSNormArraySphericalHarmonicsV2) and mod.pseudo_channels > 0 and mod.affine:
             mod.affine_weight_p.copy_(mod.affine_weight[:, :mod.pseudo_channels])
             tied.append(name)
-        elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0:
+        elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0 and not backbone_only:
             last = mod.mlp[-1]                         # rows [bias C | scale C | scale_p Cp]
             for t in (last.weight, last.bias):
                 copy_rows(t, t, [(2 * mod.channels, mod.channels, mod.pseudo_channels)])
             tied.append(name)
-        elif isinstance(mod, VelocityHead) and mod.head_pseudo:
+        elif isinstance(mod, VelocityHead) and mod.head_pseudo and not backbone_only:
             c, cp = mod.sphere_channels, mod.pseudo_channels
             mod.time_scale_p[0].load_state_dict(mod.time_mlp[0].state_dict())
             for t, src in ((mod.time_scale_p[-1].weight, mod.time_mlp[-1].weight),

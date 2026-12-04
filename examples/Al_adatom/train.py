@@ -64,6 +64,7 @@ from saddleflow.flow.soft_modes import SoftConditionDataset, SoftModeTable
 from saddleflow.models import GlobalAttn, VelocityHead
 from saddleflow.models.conv_layer_separation import check_mode
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone
+from saddleflow.models.uma_o3 import options as uma_o3_options
 from saddleflow.pretrained import _INFERENCE_OVERRIDES
 from saddleflow.utils import TrainingConfig, load_ema_weights, load_uma_backbone, train
 
@@ -86,32 +87,7 @@ def parse_args():
     p.add_argument("--conv-layer-separation", action="store_true",
                    help="conv-layer separation (saddleflow.models.conv_layer_separation): every edge message keeps only "
                         "its mirror-commuting part, so the model is mirror-equivariant; same weights, no new parameters")
-    p.add_argument("--pseudo-channels", type=int, default=0,
-                   help="pseudo (mirror-odd) channels of the uma_o3 backbone (saddleflow.models.uma_o3); 0: FM2's own")
-    p.add_argument("--pseudo-hidden-channels", type=int, default=None,
-                   help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
-    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation", "symmetrised"), default="zero",
-                   help="where FM2's W2 goes: dropped (zero) or into the hidden pseudo channels, so that the start is "
-                        "FM2 with conv-layer separation (needs --pseudo-hidden-channels equal to FM2's 128); "
-                        "symmetrised: the start is the mirror-averaged FM2, exact with --pseudo-channels 128 and "
-                        "truncated below (needs --pseudo-hidden-channels 128 and every switch below on)")
-    p.add_argument("--pseudo-gate", choices=("ordinary", "parity"), default="ordinary",
-                   help="parity: gate logits also from pseudoscalars (odd logits, zero at the start)")
-    p.add_argument("--pseudo-scalar-act", choices=("odd", "pair"), default="odd",
-                   help="l = 0 activation of the pseudo channels: odd x sigmoid(|x|), or SiLU on each ordinary/pseudo pair")
-    p.add_argument("--pseudo-norm", choices=("joint", "pair"), default="joint",
-                   help="norm statistic: one RMS over both kinds (joint), or the stock RMS of e + o and e - o (pair; "
-                        "no compensation needed)")
-    p.add_argument("--pseudo-film-l0", choices=("scale", "none"), default="scale",
-                   help="time-FiLM on pseudo l = 0: scaled like l >= 1 (scale) or left alone (none, the stock form)")
-    p.add_argument("--head-pseudo", action="store_true",
-                   help="the velocity head also reads the pseudo channels (parity head)")
-    p.add_argument("--pseudo-num-experts", type=int, default=None,
-                   help="experts of the weights that touch a pseudo channel: 0 one shared weight, K > 0 K experts with "
-                        "their own router; default: the same experts as the ordinary weights (FM2's 32)")
-    p.add_argument("--pseudo-norm-compensation", action=argparse.BooleanOptionalAction, default=True,
-                   help="scale the ordinary norm weights by sqrt(C / (C + Cp)) so that the start is exactly FM2 "
-                        "without W2 (the norms' RMS runs over both kinds of channels)")
+    uma_o3_options.add_arguments(p)      # saddleflow.models.uma_o3.options; the stock model is FM2
     p.add_argument("--soft-modes", nargs="+", default=None,
                    help="soft-mode condition: .npz files of minima's modes (soft_modes.py); off when not given")
     p.add_argument("--soft-condition-k", type=int, default=16, help="softest modes the condition is projected onto")
@@ -159,14 +135,7 @@ def main():
     pseudo = args.pseudo_channels > 0
     if pseudo and args.conv_layer_separation:
         raise SystemExit("--pseudo-channels and --conv-layer-separation are two ways to the same symmetry; use one")
-    if args.pseudo_num_experts is not None and not pseudo:
-        raise SystemExit("--pseudo-num-experts needs --pseudo-channels")
-    switches = {"pseudo_gate": args.pseudo_gate, "pseudo_scalar_act": args.pseudo_scalar_act,
-                "pseudo_norm": args.pseudo_norm}
-    if not pseudo and (args.pseudo_gate, args.pseudo_scalar_act, args.pseudo_norm, args.pseudo_film_l0,
-                       args.head_pseudo) != ("ordinary", "odd", "joint", "scale", False):
-        raise SystemExit("--pseudo-gate, --pseudo-scalar-act, --pseudo-norm, --pseudo-film-l0 and --head-pseudo need "
-                         "--pseudo-channels")
+    switches = uma_o3_options.switches(args)
     if pseudo:
         from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
 
@@ -195,7 +164,7 @@ def main():
     attn = GlobalAttn(sphere_channels=raw.sphere_channels, lmax=raw.lmax, num_heads=8, num_layers=0).to(args.device)
     head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
                         depth=release_cfg["head_depth"], head_pseudo=args.head_pseudo,
-                        pseudo_channels=args.pseudo_channels if args.head_pseudo else 0,
+                        pseudo_channels=args.pseudo_channels,
                         pseudo_scalar_act=args.pseudo_scalar_act).to(args.device)
     head_params = list(attn.parameters()) + list(head.parameters())
     for m in list(backbone.films) + list(backbone.flag_films):
@@ -220,10 +189,7 @@ def main():
 
         report = load_stock_state(loss_module, load_file(str(init / "model.safetensors")),
                                   pseudo_start=args.pseudo_start, norm_compensation=args.pseudo_norm_compensation)
-        print(f"[train] uma_o3: pseudo {args.pseudo_channels}, pseudo hidden "
-              f"{release_cfg['backbone']['pseudo_hidden_channels']}, pseudo experts "
-              f"{'shared with the ordinary weights' if args.pseudo_num_experts is None else args.pseudo_num_experts}, "
-              f"start {args.pseudo_start}; from {init}: "
+        print(f"[train] {uma_o3_options.describe(args)}; from {init}: "
               + ", ".join(f"{len(v)} {k}" for k, v in report.items()))
         print(f"[train] new tensors left at their init: {[k for k in report['new'] if 'backbone.backbone.' not in k]} "
               f"and {sum('backbone.backbone.' in k for k in report['new'])} pseudo tensors of the backbone")

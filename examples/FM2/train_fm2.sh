@@ -8,12 +8,10 @@
 #     fm2                 FM2's run as it was: FM1's weights, the stock UMA-M backbone (the default)
 #     fm_conv_separation  conv-layer separation (train.py --conv-layer-separation): every edge message keeps only its
 #                         mirror-commuting part, so the model is mirror-equivariant; same weights, no new parameters.
-#                         train_conv_separation.sh
 #     fm_o3               the uma_o3 backbone with pseudo (mirror-odd) channels (train.py --pseudo-channels): FM2's
 #                         weights in the ordinary channels, FM2's W2 routed through the hidden pseudo channels
 #                         (PSEUDO_START conv_layer_separation, the default) or dropped (zero), the pseudo channels
 #                         starting at zero.
-#                         train_o3.sh
 #
 # usage:  OUT=<output dir> [PY=python] [GPUS_PER_NODE=1] [MODEL=fm2|fm_conv_separation|fm_o3] [INIT=<release dir>] \
 #         [RESUME_FROM=<OUT>/gen/checkpoint_step_NNNNN] [MAX_STEPS=N] [EXTRA_ARGS="..."] bash examples/FM2/train_fm2.sh

@@ -136,3 +136,16 @@ def build_uma_backbone_custom(
     print(f"[backbone] CUSTOM random-init shape {cfg} -> {n/1e6:.1f}M params, "
           f"datasets={list(dataset_list) if dataset_list else ['oc22']}")
     return backbone
+
+
+def uma_backbone_config(name: str) -> dict:
+    """The backbone section of a UMA checkpoint's model config, without the class path (a release config.json's
+    `backbone`)."""
+    import json
+
+    import torch
+    from fairchem.core.calculate.pretrained_mlip import pretrained_checkpoint_path_from_name
+
+    ckpt = torch.load(pretrained_checkpoint_path_from_name(name), map_location="cpu", weights_only=False)
+    cfg = {k: v for k, v in dict(ckpt.model_config["backbone"]).items() if k != "model"}
+    return json.loads(json.dumps(cfg, default=list))

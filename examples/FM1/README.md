@@ -39,6 +39,26 @@ The script runs one rank per GPU (`GPUS_PER_NODE`, default 1) at 512 / (number o
 and the schedule stay those of FM1. Never resume on a different GPU count: warmup and the cosine horizon are counted in
 per-rank scheduler ticks. Each checkpoint is about 22 GB.
 
+## The same recipe on mirror-equivariant backbones
+
+`MODEL` runs FM1's recipe from base UMA-M on one of three mirror-equivariant backbones. Each start is applied to the
+backbone only. The time-FiLM starts at zero and the velocity head starts fresh, as in FM1.
+
+| `MODEL` | backbone | start |
+|---|---|---|
+| `fm1` (default) | stock UMA-M | UMA-M |
+| `fm_conv_separation` | conv-layer separation, no new parameters | UMA-M with conv-layer separation |
+| `fm_o3` | linear-only uma_o3, 32 pseudo channels, 128 pseudo hidden | the same: UMA-M's W2 goes through the hidden pseudo channels; the per-atom pseudo channels start at zero |
+| `fm_o3_adv` | `fm_o3` plus the parity nonlinearities and the parity head | the mirror-averaged UMA-M backbone, truncated to 32 pseudo channels |
+
+```bash
+MODEL=fm_o3_adv MATERIALSSADDLES_ROOT=<v2 data> OUT=<output dir> bash examples/FM1/train_fm1.sh
+```
+
+`PSEUDO_CHANNELS` and `PSEUDO_HIDDEN_CHANNELS` change the uma_o3 widths. Both starts need a pseudo hidden width of 128.
+The uma_o3 backbones are larger than UMA-M's 1.4 B parameters (about 2.0 B at 32 pseudo channels), so each step takes
+longer and uses more memory. `examples/MaterialsSaddles/check_starts.py --stock uma-m-1p1` checks the starts on UMA-M on a CPU.
+
 ## `provenance/`
 
 | file | what it is |
