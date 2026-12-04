@@ -167,7 +167,7 @@ memcheck_submit() {
     local arm
     for arm in $ARMS; do
         echo "$arm: memcheck $(sbatch --nodes=1 --ntasks=1 --no-requeue --parsable --partition=gpu \
-            --constraint="$TRAIN_GPUS" --gres=gpu:1 --cpus-per-task=8 --mem=96G --time=00:30:00 \
+            --constraint="$TRAIN_GPUS" --gres=gpu:1 --cpus-per-task=8 --mem=96G --time=00:20:00 \
             --job-name=al_memcheck_$arm --output="$RESULTS/memcheck/%x_%j.out" \
             --export=ALL,REPO=$REPO,ARM=$arm "$SCRIPT" memcheck)"
     done
