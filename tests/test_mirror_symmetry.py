@@ -43,7 +43,9 @@ VARIANTS = {
     "uma_o3_pseudo_experts": o3(8, pseudo_num_experts=3),
     "uma_o3_all_switches": o3(8, {"pseudo_film_l0": "none", "head_pseudo": True}, **SWITCHES),
     "uma_o3_parity_gate_only": o3(8, {"head_pseudo": True}, pseudo_gate="parity"),
+    "uma_o3_all_switches_flag": o3(8, {"pseudo_film_l0": "none", "head_pseudo": True, "flag": True}, **SWITCHES),
 }
+FLAG = torch.tensor([1.0, 0.0, 1.0, 0.0])          # the per-atom flag input (FM2's recipe), on _cell's four atoms
 
 
 def build(config, seed=0, randomise=True):
@@ -76,8 +78,9 @@ def run(model, atoms, t=0.3):
     batch = data_list_collater([build_atomic_data(x, rec["Z"], rec["cell"], rec["task_name"], rec["charge"],
                                                   rec["spin"], rec["fixed"])], otf_graph=True)
     tt = torch.full((1,), t)
+    flag = FLAG[: len(atoms)] if model.backbone.inject_flag else None
     with torch.no_grad():
-        emb = model.backbone(batch, tt, batch.batch)
+        emb = model.backbone(batch, tt, batch.batch, flag=flag)
         p = emb.get("node_embedding_pseudo")
         return emb["node_embedding"], p, model.velocity_head(emb["node_embedding"], tt, batch.batch, x_pseudo=p)
 

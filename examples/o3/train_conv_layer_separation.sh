@@ -10,9 +10,12 @@
 # part, so the model is mirror-equivariant. UMA-M's own weights and architecture (1.4 B parameters, nothing new); the
 # start is UMA-M with separation.
 #
-# FM1's recipe (examples/FM1) from base UMA-M-1.1: one epoch over all four MaterialsSaddles subsets, global batch 512.
-# The start applies to the backbone; the time-FiLM and the velocity head start fresh, as in FM1. One rank per GPU
-# (SPMD); any GPU count that divides 512 gives the same schedule, but never resume on a different count.
+# A full fine-tune of base UMA-M-1.1, as FM1 started (examples/FM1), under FM2's training conditions (examples/FM2):
+# noise on a chosen set of atoms (mover-set starts), the per-atom flag that marks them (--inject-flag) and the rigid
+# drift removed in bulk systems (--align-com). One epoch over all four MaterialsSaddles subsets, global batch 512. The
+# start applies to the backbone; the time-FiLM, the flag layers and the velocity head start fresh. One rank per GPU
+# (SPMD); any GPU count that divides 512 gives the same schedule, but never resume on a different count. FM2's stock
+# model took about 63 h on 64 GH200s, so expect two or more allocations.
 #
 # Submit from the repository root (add your cluster's -A <account>, -p <partition> or -C <constraint>):
 #     sbatch --export=ALL,OUT=<output dir>,MATERIALSSADDLES_ROOT=<v2 data> examples/o3/train_conv_layer_separation.sh
@@ -32,15 +35,18 @@ BS=$(( 512 / WORLD ))
 # ------------------------------------------------------------------------------------------------- the model
 MODEL_ARGS="--conv-layer-separation"
 
-ARGS="--all-subsets --output-dir $OUT --subset-repeat oc22=8,mp20bat=8,oc20=2 --task-name-map oc22=oc20 \
-  --backbone uma-m-1p1 --mixed-precision no --grad-clip-norm 1.0 --batch-size $BS --num-epochs 1 \
-  --learning-rate 1e-3 --uma-lr 3e-3 --warmup-steps $(( 250 * WORLD )) --ema-decay 0.9996 \
+# FM2's settings (examples/FM2/train_fm2.sh) without --init-weights, so the start is base UMA-M; EMA decay 1 - 50 / 132,226
+# (the steps of one epoch), as FM2.
+ARGS="--all-subsets --subset-repeat oc22=8,mp20bat=8,oc20=2 --task-name-map oc22=oc20 --com-symmetric-loss \
+  --output-dir $OUT --backbone uma-m-1p1 --mixed-precision no --grad-clip-norm 1.0 --batch-size $BS --num-epochs 1 \
+  --learning-rate 1e-3 --uma-lr 3e-3 --warmup-steps $(( 250 * WORLD )) --ema-decay 0.9996218595435088 \
   --loss-type huber --huber-delta 0.05 \
-  --delta-endpoint-channels 0 --path-start-prob 1.0 --path-noise-sigma 0.3 --path-u-power 2.0 \
-  --log-every 50 --save-every-epochs 1 --save-every-steps 2000 --val-every-steps 2000 --max-val-records 4000 \
-  --num-workers 2 --unfreeze-uma-all --early-time-film-blocks 0,1,2,3,4,5,6,7,8,9 --head-depth 3 --attn-layers 0 \
-  --com-symmetric-loss --xt-target-correction --xt-perturb-sigma 0.05 \
-  --no-inject-force --no-dimer-residual --no-frozen-force-backbone --no-endpoint-features --eigenmode-aux-weight 0 \
+  --delta-endpoint-channels 0 --no-inject-force --no-dimer-residual --no-frozen-force-backbone --no-endpoint-features \
+  --eigenmode-aux-weight 0 --unfreeze-uma-all --early-time-film-blocks 0,1,2,3,4,5,6,7,8,9 --head-depth 3 --attn-layers 0 \
+  --xt-target-correction --xt-perturb-sigma 0.05 \
+  --mover-start-prob 1 --mover-thresh 0.5 --mover-sigma 0.3 --mover-u0-prob 0.5 --inject-flag \
+  --mover-all-prob 0.2 --mover-thresh-max 1.0 --mover-ball-prob 0.2 --mover-ball-rmin 3 --mover-ball-rmax 5 --align-com \
+  --log-every 50 --save-every-steps 2000 --val-every-steps 2000 --max-val-records 4000 --num-workers 4 \
   $MODEL_ARGS ${RESUME_FROM:+--resume-from $RESUME_FROM}"
 
 mkdir -p "$OUT"
