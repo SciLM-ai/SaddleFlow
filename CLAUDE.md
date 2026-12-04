@@ -1,8 +1,10 @@
-## Plots and results
-- When making plots, save them to disk and report the file path. Do not open/read image files unless I explicitly ask.
-- Check results numerically (print key metrics, tail logs) instead of viewing figures.
-- If a plot genuinely needs visual inspection, view at most one or two per session.
+# CLAUDE.md
 
+Guide for anyone (person or coding agent) working on SaddleFlow. Machine- or person-specific notes (cluster paths,
+job logs, unpublished experiments) belong in an untracked `CLAUDE.local.md` next to this file; it is git-ignored and
+must never be committed.
+
+## What SaddleFlow is
 
 SaddleFlow generates transition-state (first-order saddle) structures for periodic materials by **flow matching**.
 The velocity field is Meta FAIR's pretrained **UMA** backbone (`uma-s-1p2` or `uma-m-1p1`) with an equivariant
