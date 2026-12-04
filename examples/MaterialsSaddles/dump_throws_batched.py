@@ -59,7 +59,7 @@ def flow_batch(model, xs, recs, K, dc, device, vscale=1.0, flags=None):
                                    for i in range(B)], dim=0).to(device)
                 v = model.velocity_head(h, tt, b.batch, delta_endpoint=delta)
             else:
-                v = model.velocity_head(h, tt, b.batch)
+                v = model.velocity_head(h, tt, b.batch, x_pseudo=feat.get("node_embedding_pseudo"))
             v = apply_output_projections(v, fixed_cat, b.batch, B).cpu().float()
             vs = torch.split(v, sizes)
             xs = [wrap_positions(xs[i] + vscale * vs[i] / K, cells[i]) for i in range(B)]

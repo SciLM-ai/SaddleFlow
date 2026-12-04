@@ -85,7 +85,7 @@ def _velocity(model, x, t, record, cell, delta_channels, device):
             ], dim=1).to(device)
             v = model.velocity_head(h, t_tensor, batch.batch, delta_endpoint=delta)
         else:
-            v = model.velocity_head(h, t_tensor, batch.batch)
+            v = model.velocity_head(h, t_tensor, batch.batch, x_pseudo=feat.get("node_embedding_pseudo"))
         return apply_output_projections(v, record["fixed"].to(device), batch.batch, 1).cpu().float()
 
 
@@ -138,7 +138,7 @@ def run_flow(model, x, record, cell, n_steps, delta_channels, device):
                 ], dim=1).to(device)
                 v = model.velocity_head(h, t_tensor, batch.batch, delta_endpoint=delta)
             else:
-                v = model.velocity_head(h, t_tensor, batch.batch)
+                v = model.velocity_head(h, t_tensor, batch.batch, x_pseudo=feat.get("node_embedding_pseudo"))
             v = apply_output_projections(v, record["fixed"].to(device), batch.batch, 1).cpu()
             x = wrap_positions(x + float(os.environ.get('SF_VSCALE', '1.0')) * v.float() / n_steps, cell)
     return x

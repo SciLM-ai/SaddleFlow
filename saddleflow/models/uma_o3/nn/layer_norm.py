@@ -504,8 +504,10 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         # mean over the C channels of (e ± o)**2 = e**2 + o**2 ± 2 e o (o is zero past channel Cp)
         s_sq = (stat(e.pow(2)) + stat(o.pow(2))) / c
         s_cross = 2.0 * stat(e_p * o) / c
-        r_u = (s_sq + s_cross + self.eps).pow(-0.5)
-        r_w = (s_sq - s_cross + self.eps).pow(-0.5)
+        # (s_sq ± s_cross) is the mean of (e ± o)**2, never negative; computed as a difference, float32 rounding can take
+        # it below -eps (large features, e ≈ ±o at an atom) and the power to NaN, so clamp it
+        r_u = ((s_sq + s_cross).clamp_min(0) + self.eps).pow(-0.5)
+        r_w = ((s_sq - s_cross).clamp_min(0) + self.eps).pow(-0.5)
         r_even, r_odd = 0.5 * (r_u + r_w), 0.5 * (r_u - r_w)
         out_e = e * r_even
         out_e = torch.cat((out_e.narrow(2, 0, cp) + o * r_odd, out_e.narrow(2, cp, c - cp)), dim=2)
