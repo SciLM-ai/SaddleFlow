@@ -65,8 +65,11 @@ class TimeFiLM(nn.Module):
         time_embed_dim: sinusoidal-embedding dimension (must be even). Default 64.
         time_mlp_hidden: hidden width of the time MLP. Default 128.
         pseudo_channels: pseudo (mirror-odd) channels that follow the ordinary ones on x's channel axis
-            (`saddleflow.models.uma_o3`). They get no time bias, only a (1 + scale(t)) gate at every l,
-            including l = 0. Default 0.
+            (`saddleflow.models.uma_o3`). They get no time bias, only a (1 + scale(t)) gate. Default 0.
+        pseudo_l0: where the pseudo gate acts: "scale" (every l, including l = 0; the original uma_o3) or "none"
+            (l >= 1 only, pseudo l = 0 left alone: the stock FiLM's form on the pseudo part of the mirror-symmetrised
+            stock model, whose bias goes to the ordinary part and whose scale acts at l >= 1 on both). The weight
+            layout is the same either way.
     """
 
     def __init__(
@@ -75,10 +78,14 @@ class TimeFiLM(nn.Module):
         time_embed_dim: int = 64,
         time_mlp_hidden: int = 128,
         pseudo_channels: int = 0,
+        pseudo_l0: str = "scale",
     ):
         super().__init__()
+        if pseudo_l0 not in ("scale", "none"):
+            raise ValueError(f"pseudo_l0 {pseudo_l0!r}, expected 'scale' or 'none'")
         self.channels = channels
         self.pseudo_channels = pseudo_channels
+        self.pseudo_l0 = pseudo_l0
         self.time_embed_dim = time_embed_dim
         self.mlp = nn.Sequential(
             nn.Linear(time_embed_dim, time_mlp_hidden),
@@ -126,8 +133,8 @@ class TimeFiLM(nn.Module):
 
     def _forward_parity(self, x, params, batch_idx):
         """x: (N, num_sph, C + C_p), ordinary channels first. Ordinary channels as in `forward`;
-        pseudo channels are only multiplied by (1 + scale_p(t)) at every l, since adding a constant
-        would break their sign flip under mirrors."""
+        pseudo channels are only multiplied by (1 + scale_p(t)), at every l or at l >= 1 (`pseudo_l0`), since
+        adding a constant would break their sign flip under mirrors."""
         bias, scale, scale_p = params.split(
             (self.channels, self.channels, self.pseudo_channels), dim=-1
         )
@@ -143,5 +150,8 @@ class TimeFiLM(nn.Module):
         x_o, x_p = x.split((self.channels, self.pseudo_channels), dim=2)
         out_l0 = (x_o[:, 0, :] + bias).unsqueeze(1)
         out_lge1 = x_o[:, 1:, :] * (1.0 + scale).unsqueeze(1)
-        out_p = x_p * (1.0 + scale_p).unsqueeze(1)
+        if self.pseudo_l0 == "none":
+            out_p = torch.cat((x_p[:, :1], x_p[:, 1:] * (1.0 + scale_p).unsqueeze(1)), dim=1)
+        else:
+            out_p = x_p * (1.0 + scale_p).unsqueeze(1)
         return torch.cat([torch.cat([out_l0, out_lge1], dim=1), out_p], dim=2)

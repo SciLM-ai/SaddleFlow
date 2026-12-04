@@ -3,8 +3,9 @@
 UMA mixes 32 copies ("experts") of every SO(2) convolution weight per system, with coefficients from one router
 (`routing_mlp`, on the composition and the charge, spin and task embedding). With pseudo channels (SO2_m_Conv), each
 merged m > 0 weight holds four blocks, [[W1_oo, W2_po], [W2_op, -W1_pp]], and by default all four are mixed from the
-same `num_experts` experts, as is `fc_m0_p`, the pseudo m = 0 weight. `pseudo_num_experts` changes only the weights
-that touch a pseudo channel (W2_po, W2_op, W1_pp and `fc_m0_p`):
+same `num_experts` experts, as are `fc_m0_p`, the pseudo m = 0 weight, and `fc_m0_p_gate`, conv1's odd gate logits
+(pseudo_gate="parity"). `pseudo_num_experts` changes only the weights that touch a pseudo channel (W2_po, W2_op, W1_pp,
+`fc_m0_p` and `fc_m0_p_gate`):
 
     None   the default: the same experts as the ordinary weights (one MOLE per merged weight, as before)
     0      no experts: one shared weight
@@ -13,8 +14,8 @@ that touch a pseudo channel (W2_po, W2_op, W1_pp and `fc_m0_p`):
 
 W1_oo always keeps the backbone's `num_experts` experts and router. The four blocks are assembled into the merged
 weight once per system and applied as before, so the work per edge does not change; the pseudo experts only save
-parameters, gradients and optimizer state. The pseudo gate rows of conv1's `fc_m0` (gates are computed from ordinary
-scalars) stay with the ordinary experts.
+parameters, gradients and optimizer state. The pseudo channels' own gate rows of conv1's `fc_m0` (computed from
+ordinary scalars) stay with the ordinary experts.
 """
 
 from __future__ import annotations
@@ -126,12 +127,16 @@ def convert_pseudo_experts(model: nn.Module, pseudo_num_experts: int) -> None:
         if not isinstance(conv, SO2_Convolution) or conv.pseudo_channels == 0 or not isinstance(conv.fc_m0, MOLE):
             continue
         device = conv.fc_m0.weights.device
-        old = conv.fc_m0_p
-        if pseudo_num_experts > 0:
-            conv.fc_m0_p = MOLE(num_experts=pseudo_num_experts, global_mole_tensors=model.global_mole_tensors_pseudo,
-                                in_features=old.in_features, out_features=old.out_features, bias=False).to(device)
-        else:
-            conv.fc_m0_p = nn.Linear(old.in_features, old.out_features, bias=False).to(device)
+        for attr in ("fc_m0_p", "fc_m0_p_gate"):
+            old = getattr(conv, attr, None)
+            if old is None:
+                continue
+            if pseudo_num_experts > 0:
+                new = MOLE(num_experts=pseudo_num_experts, global_mole_tensors=model.global_mole_tensors_pseudo,
+                           in_features=old.in_features, out_features=old.out_features, bias=False)
+            else:
+                new = nn.Linear(old.in_features, old.out_features, bias=False)
+            setattr(conv, attr, new.to(device))
         for m_conv in conv.so2_m_conv:
             m_conv.fc = ParityMOLE(m_conv.num_coefficients, m_conv.sphere_channels, m_conv.pseudo_channels,
                                    m_conv.m_output_channels, m_conv.m_output_pseudo_channels, model.num_experts,

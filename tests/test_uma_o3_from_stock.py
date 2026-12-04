@@ -14,7 +14,9 @@ import torch
 pytest.importorskip("fairchem.core")
 
 from fairchem.core.models.uma.escn_moe import eSCNMDMoeBackbone as FairchemMoeBackbone  # noqa: E402
-from test_uma_o3 import BACKBONE, _batch, _cell, _randomise_zero_params, _transform, INVERSION, MIRROR, rel  # noqa: E402
+from fairchem.core.models.uma.nn.so2_layers import SO2_m_Conv as FairchemSO2mConv  # noqa: E402
+from test_uma_o3 import (BACKBONE, _batch, _cell, _parity_sign, _randomise_zero_params, _transform,  # noqa: E402
+                         INVERSION, MIRROR, rel)
 
 from saddleflow.models.conv_layer_separation import apply_conv_layer_separation  # noqa: E402
 from saddleflow.models.time_filmed_backbone import TimeFiLMBackbone  # noqa: E402
@@ -29,7 +31,8 @@ SEP = "conv_layer_separation"
 class Model(torch.nn.Module):
     """The release layout (backbone. / velocity_head.) with the flag input, as in FM2."""
 
-    def __init__(self, pseudo_channels=0, pseudo_hidden_channels=None, seed=0, fairchem=False, pseudo_num_experts=None):
+    def __init__(self, pseudo_channels=0, pseudo_hidden_channels=None, seed=0, fairchem=False, pseudo_num_experts=None,
+                 film_l0="scale", head_pseudo=False, **switches):
         super().__init__()
         torch.manual_seed(seed)
         if fairchem:
@@ -37,9 +40,12 @@ class Model(torch.nn.Module):
         else:
             raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=pseudo_channels,
                                     pseudo_hidden_channels=pseudo_hidden_channels,
-                                    pseudo_num_experts=pseudo_num_experts)
-        self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_flag=True)
-        self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3)
+                                    pseudo_num_experts=pseudo_num_experts, **switches)
+        self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_flag=True, pseudo_film_l0=film_l0)
+        self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3,
+                                          head_pseudo=head_pseudo,
+                                          pseudo_channels=pseudo_channels if head_pseudo else 0,
+                                          pseudo_scalar_act=switches.get("pseudo_scalar_act", "odd"))
         self.eval()
 
     def forward(self, atoms):
@@ -48,7 +54,8 @@ class Model(torch.nn.Module):
         flag = torch.zeros(len(atoms), dtype=torch.bool)
         flag[1] = True
         emb = self.backbone(batch, tt, batch.batch, flag=flag)
-        return emb, self.velocity_head(emb["node_embedding"], tt, batch.batch)
+        return emb, self.velocity_head(emb["node_embedding"], tt, batch.batch,
+                                       x_pseudo=emb.get("node_embedding_pseudo"))
 
 
 @torch.no_grad()
@@ -262,7 +269,7 @@ def test_separation_start_writers_train_from_the_first_step(stock):
 
 
 # ---------------------------------------------------------------- releases
-def _save_release(model, path, cp, hp, state=None, pseudo_num_experts=None):
+def _save_release(model, path, cp, hp, state=None, pseudo_num_experts=None, switches=None, top=None):
     from safetensors.torch import save_file
 
     state = state if state is not None else {k: v.contiguous() for k, v in model.state_dict().items()
@@ -270,10 +277,10 @@ def _save_release(model, path, cp, hp, state=None, pseudo_num_experts=None):
     save_file(state, str(path / "model.safetensors"))
     backbone_cfg = {k: v for k, v in BACKBONE.items()
                     if k not in ("always_use_pbc", "otf_graph", "radius_pbc_version", "use_quaternion_wigner")}
-    backbone_cfg = {**backbone_cfg, "pseudo_channels": cp, "pseudo_hidden_channels": hp}
+    backbone_cfg = {**backbone_cfg, "pseudo_channels": cp, "pseudo_hidden_channels": hp, **(switches or {})}
     if pseudo_num_experts is not None:
         backbone_cfg["pseudo_num_experts"] = pseudo_num_experts
-    cfg = {"backbone": backbone_cfg, "film_blocks": [0, 1], "head_depth": 3, "flag": True}
+    cfg = {"backbone": backbone_cfg, "film_blocks": [0, 1], "head_depth": 3, "flag": True, **(top or {})}
     (path / "config.json").write_text(json.dumps(cfg))
     return state
 
@@ -382,3 +389,207 @@ def test_settings_and_pseudo_router_trainable():
         if has_router:
             assert all(p.requires_grad for p in raw.routing_mlp_pseudo.parameters())
             assert not any(p.requires_grad for n, p in raw.named_parameters() if not n.startswith("routing_mlp_pseudo"))
+
+
+# ---------------------------------------------------------------- the symmetrised start: the mirror-averaged stock model
+SYM = dict(pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair")
+
+
+def _cell8():
+    """Eight atoms at random (fixed) positions: no symmetry, so the stock model's odd part is large."""
+    import numpy as np
+    from ase import Atoms
+
+    pos = np.random.default_rng(0).uniform(0, 7, (8, 3))
+    return Atoms("Cu5Ag3", positions=pos, cell=[7.0, 7.0, 7.0], pbc=True)
+
+
+@pytest.fixture(scope="module")
+def chiral_stock():
+    """A trained-like stock model with a strong chiral part (W2, the only mirror-breaking weights, x6): the odd part
+    of its features is ~0.2 of the even part on _cell8. The controls below are second order in that fraction (they
+    are differences of even functions), so on a nearly mirror-symmetric model they would be too small to see."""
+    m = Model()
+    _randomise_zero_params(m)
+    with torch.no_grad():
+        for mod in m.modules():
+            if isinstance(mod, (FairchemSO2mConv, SO2_m_Conv)):     # Model() is uma_o3's copy with no pseudo channels
+                _rows(_weight(mod.fc), mod.out_channels_half, mod.out_channels_half).mul_(6.0)
+    return m
+
+
+def _sym_reference(stock, at):
+    """(h(x) + D(I) h(I x)) / 2 and (h(x) - D(I) h(I x)) / 2 per atom, and the velocity (v(x) - v(I x)) / 2."""
+    with torch.no_grad():
+        h, v = stock(at)
+        h_i, v_i = stock(_transform(at, INVERSION))
+    sign = _parity_sign(stock.backbone.backbone.lmax)
+    a, b = h["node_embedding"], sign * h_i["node_embedding"]
+    return 0.5 * (a + b), 0.5 * (a - b), 0.5 * (v - v_i)
+
+
+def _symmetrised(stock, head_pseudo=True):
+    model = Model(16, 16, seed=1, film_l0="none", head_pseudo=head_pseudo, **SYM)
+    report = load_stock_state(model, stock.state_dict(), pseudo_start="symmetrised")
+    assert report["tied"] and not report["zeroed_writers"]
+    return model
+
+
+def test_symmetrised_start_is_the_mirror_average_of_stock(chiral_stock):
+    """The claim: with C_p = C, H_p = H, shared experts and the parity switches, the symmetrised start computes the
+    mirror-averaged stock backbone in one pass, ordinary part and pseudo part, and with the parity head its velocity."""
+    at = _cell8()
+    e_ref, o_ref, v_sym = _sym_reference(chiral_stock, at)
+    assert o_ref.norm() > 1e-1 * e_ref.norm()            # the odd part is not negligible, so this can fail
+    with torch.no_grad():
+        emb, v = _symmetrised(chiral_stock)(at)
+        _, v_stock = chiral_stock(at)
+    assert rel(emb["node_embedding"], e_ref) < 1e-5
+    assert rel(emb["node_embedding_pseudo"], o_ref) < 1e-4
+    assert rel(v, v_sym) < 1e-5
+    assert rel(v_stock, v_sym) > 1e-2                    # stock is not mirror-consistent, so this can fail
+
+
+def test_symmetrised_start_on_the_default_cell(stock):
+    """The same on the module's 4-atom cell and the unmodified stock model (odd part ~1 % of the even part)."""
+    at = _cell()
+    e_ref, o_ref, v_sym = _sym_reference(stock, at)
+    with torch.no_grad():
+        emb, v = _symmetrised(stock)(at)
+    assert rel(emb["node_embedding"], e_ref) < 1e-5 and rel(emb["node_embedding_pseudo"], o_ref) < 1e-4
+    assert rel(v, v_sym) < 1e-5
+
+
+def test_without_the_pseudoscalar_gate_the_mirror_average_is_not_reproduced(chiral_stock):
+    """The control: removing only the odd gate logits breaks the match by two orders of magnitude more than the
+    match's own error."""
+    from saddleflow.models.uma_o3.escn_md_block import zero_parity_gate_
+
+    at = _cell8()
+    e_ref, _, _ = _sym_reference(chiral_stock, at)
+    model = _symmetrised(chiral_stock)
+    with torch.no_grad():
+        exact = rel(model(at)[0]["node_embedding"], e_ref)
+        zero_parity_gate_(model)
+        without = rel(model(at)[0]["node_embedding"], e_ref)
+    assert without > 1e-4 and without > 100 * exact, (without, exact)
+
+
+def test_without_the_parity_head_the_velocity_is_not_the_mirror_average(chiral_stock):
+    """The head is nonlinear: reading only the ordinary part, it does not give the mirror-averaged velocity."""
+    at = _cell8()
+    _, _, v_sym = _sym_reference(chiral_stock, at)
+    with torch.no_grad():
+        exact = rel(_symmetrised(chiral_stock)(at)[1], v_sym)
+        without = rel(_symmetrised(chiral_stock, head_pseudo=False)(at)[1], v_sym)
+    assert without > 1e-4 and without > 100 * exact, (without, exact)
+
+
+def test_symmetrised_start_is_equivariant_and_trains(chiral_stock):
+    """Started symmetrised, the model is inversion- and mirror-equivariant, and every weight of the odd gate logits
+    gets a gradient on the first step except block 0's conv1 one (its pseudo input is always zero)."""
+    model = _symmetrised(chiral_stock)
+    at = _cell8()
+    with torch.no_grad():
+        _, v_i = model(_transform(at, INVERSION))
+        _, v_m = model(_transform(at, MIRROR))
+    model.train()
+    model.backbone.backbone.eval()
+    _, v = model(at)
+    assert rel(v_i, -v.detach()) < 1e-4
+    assert rel(v_m, v.detach() @ torch.as_tensor(MIRROR, dtype=torch.float32).T) < 1e-4
+    (v * torch.randn(v.shape, generator=torch.Generator().manual_seed(2))).sum().backward()
+    dead = {n for n, p in model.named_parameters()
+            if any(f".{k}." in n for k in ("fc_m0_p_gate", "scalar_mlp_p", "gate_proj_odd")) and p.grad.abs().sum() == 0}
+    assert dead == {"backbone.backbone.blocks.0.edge_wise.so2_conv_1.fc_m0_p_gate.weights"}
+
+
+@pytest.mark.parametrize("bad", [dict(cp=8), dict(pseudo_norm="joint"), dict(pseudo_scalar_act="odd"),
+                                 dict(film_l0="scale"), dict(pseudo_num_experts=0), dict(head_act="odd")],
+                         ids=["width", "norm", "act", "film", "experts", "head"])
+def test_symmetrised_start_checks_its_settings(stock, bad):
+    sw = {**SYM, **{k: v for k, v in bad.items() if k.startswith("pseudo_") and k != "pseudo_num_experts"}}
+    cp = bad.get("cp", 16)
+    model = Model(cp, 16, seed=1, film_l0=bad.get("film_l0", "none"), pseudo_num_experts=bad.get("pseudo_num_experts"),
+                  head_pseudo=True, **sw)
+    if "head_act" in bad:
+        for layer in model.velocity_head.layers:
+            if hasattr(layer, "act"):
+                layer.act.scalar_act = bad["head_act"]
+    with pytest.raises(ValueError, match="symmetrised"):
+        load_stock_state(model, stock.state_dict(), pseudo_start="symmetrised")
+
+
+# ---------------------------------------------------------------- the zero and separation starts with the new switches
+@pytest.mark.parametrize("start", ["zero", SEP])
+def test_paired_starts_are_exact_without_compensation(stock, start):
+    """With the paired norm and zero per-atom pseudo channels every switch reduces to the stock form, so the zero and
+    separation starts are exact with no norm compensation (and the odd gate weights get no gradient at step 0: they
+    read the per-atom pseudo channels, zero until the writers move)."""
+    ref = copy.deepcopy(stock)
+    if start == "zero":
+        _zero_stock_w2(ref)
+    else:
+        ref = _separated_reference(stock)
+    model = Model(8, 16, seed=1, film_l0="none", head_pseudo=True, **SYM)
+    report = load_stock_state(model, stock.state_dict(), pseudo_start=start)
+    assert not [k for k in report["ordinary_rows"] if "affine_weight (x" in k]       # nothing compensated
+    at = _cell()
+    with torch.no_grad():
+        emb_ref, v_ref = ref(at)
+    model.train()
+    model.backbone.backbone.eval()
+    emb, v = model(at)
+    assert rel(v.detach(), v_ref) < 1e-4 and rel(emb["node_embedding"].detach(), emb_ref["node_embedding"]) < 1e-4
+    assert emb["node_embedding_pseudo"].abs().max().item() == 0
+    (v * torch.randn(v.shape, generator=torch.Generator().manual_seed(2))).sum().backward()
+    gate = [p.grad for n, p in model.named_parameters() if any(f".{k}." in n for k in ("fc_m0_p_gate", "scalar_mlp_p"))]
+    assert gate and all(g is None or g.abs().sum() == 0 for g in gate)
+
+
+# ---------------------------------------------------------------- releases with the switches
+def test_switches_release_round_trip(chiral_stock, tmp_path):
+    """A release with every switch on (backbone: pseudo_gate, pseudo_scalar_act, pseudo_norm; top level:
+    pseudo_film_l0, head_pseudo) rebuilds them through SaddleFlow.from_pretrained and reproduces the output."""
+    from saddleflow.pretrained import SaddleFlow
+
+    model = _symmetrised(chiral_stock)
+    state = _save_release(model, tmp_path, 16, 16, switches=SYM, top={"pseudo_film_l0": "none", "head_pseudo": True})
+    loaded = SaddleFlow.from_pretrained(str(tmp_path), device="cpu")
+    raw = loaded.backbone.backbone
+    assert (raw.pseudo_gate, raw.pseudo_scalar_act, raw.pseudo_norm) == ("parity", "pair", "pair")
+    assert loaded.backbone.films[0].pseudo_l0 == "none" and loaded.velocity_head.head_pseudo
+    for k, v in loaded.state_dict().items():
+        if not k.startswith("backbone.film."):
+            assert torch.equal(v, state[k]), k
+    at = _cell8()
+    with torch.no_grad():
+        _, v_ref = model(at)
+        _, v = Model.forward(loaded, at)
+    assert rel(v, v_ref) < 1e-5
+
+
+def test_add_parity_gate_to_a_release(stock, tmp_path):
+    """A uma_o3 release without the pseudoscalar gate loads with add_parity_gate=True: only the gate's keys are
+    missing, they stay at zero, and the model computes what the release does. Without the flag the release loads as
+    saved; a stock release is refused."""
+    from saddleflow.pretrained import SaddleFlow
+
+    model = Model(8, 8, seed=1)
+    load_stock_state(model, stock.state_dict())
+    _randomise_writers(model)
+    _save_release(model, tmp_path, 8, 8)
+    plain = SaddleFlow.from_pretrained(str(tmp_path), device="cpu")
+    gated = SaddleFlow.from_pretrained(str(tmp_path), device="cpu", add_parity_gate=True)
+    assert plain.backbone.backbone.pseudo_gate == "ordinary" and gated.backbone.backbone.pseudo_gate == "parity"
+    new = [n for n, p in gated.named_parameters() if ".fc_m0_p_gate." in n or ".scalar_mlp_p." in n]
+    assert new and all(dict(gated.named_parameters())[n].abs().max() == 0 for n in new)
+    at = _cell()
+    with torch.no_grad():
+        emb_p, v_p = Model.forward(plain, at)
+        emb_g, v_g = Model.forward(gated, at)
+    assert emb_p["node_embedding_pseudo"].abs().max() > 0
+    assert rel(v_g, v_p) < 1e-5 and rel(emb_g["node_embedding_pseudo"], emb_p["node_embedding_pseudo"]) < 1e-5
+    _save_release(stock, tmp_path, 0, 0)
+    with pytest.raises(ValueError, match="add_parity_gate"):
+        SaddleFlow.from_pretrained(str(tmp_path), device="cpu", add_parity_gate=True)

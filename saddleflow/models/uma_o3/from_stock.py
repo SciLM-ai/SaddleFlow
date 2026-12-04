@@ -15,8 +15,18 @@ pseudo_start="conv_layer_separation". Stock W2 is routed through the hidden pseu
     model with conv-layer separation. Only the writers into the per-atom pseudo channels start at zero (conv2's
     W2_op and W1_pp). Needs the pseudo hidden width equal to the hidden width, which W2 fills.
 
-Either way the per-atom pseudo channels start exactly at zero. Tensors are matched by name and by the module they
-belong to, never by shape.
+pseudo_start="symmetrised". The model computes the mirror-symmetrised stock model exactly: node_embedding =
+    (h(x) + D(I) h(I x)) / 2 and node_embedding_pseudo = (h(x) - D(I) h(I x)) / 2, with h the stock backbone (and its
+    time-FiLM), I the inversion and D(I) = (-1)^l per degree; with the parity head (head_pseudo) the velocity is
+    (v(x) - v(I x)) / 2. Writing u for a stock feature on x and w for D(I) times it on I x, e = (u + w)/2 and
+    o = (u - w)/2, the stock conv (W1 + i W2) on u is (W1 - i W2) on w, so e' = W1 e + i W2 o and o' = W1 o + i W2 e:
+    every pseudo weight is its ordinary twin (W1_pp = W1_oo = W1, W2_op = W2_po = W2, fc_m0_p = the m = 0 rows of
+    fc_m0, the odd gate logits = the gate rows, weight_p = weight, affine_weight_p = affine_weight, scale_p = scale),
+    and the nonlinearities are the paired ones. Needs pseudo widths equal to the ordinary ones, shared experts,
+    pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair" and FiLM pseudo_l0="none". Nothing is zeroed.
+
+The zero and separation starts leave the per-atom pseudo channels exactly at zero. Tensors are matched by name and by
+the module they belong to, never by shape.
 """
 
 from __future__ import annotations
@@ -27,12 +37,14 @@ import torch
 import torch.nn as nn
 
 from ..time_film import TimeFiLM
+from ..velocity_head import ParityUMAGate, VelocityHead
+from .escn_md import eSCNMDBackbone
 from .escn_md_block import Edgewise, SpectralAtomwise, eSCNMD_Block
 from .nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2
 from .nn.pseudo_experts import ParityMOLE
 from .nn.so2_layers import SO2_Convolution, SO2_m_Conv
 
-PSEUDO_STARTS = ("zero", "conv_layer_separation")
+PSEUDO_STARTS = ("zero", "conv_layer_separation", "symmetrised")
 
 
 def _weight(layer: nn.Module) -> torch.Tensor:
@@ -102,8 +114,8 @@ def zero_pseudo_writers(module: nn.Module, pseudo_start: str = "zero") -> list[s
     channels (both convolutions' `fc_m0_p`, conv1's W2_po and W1_pp, the feed-forward `weight_p`s) see a zero input,
     change nothing at the start and keep their random values. As with LoRA's B = 0, A random, the writers get a
     gradient on the first step and the readers once the writers have moved. Returns the zeroed blocks' names."""
-    if pseudo_start not in PSEUDO_STARTS:
-        raise ValueError(f"pseudo_start {pseudo_start!r}, expected one of {PSEUDO_STARTS}")
+    if pseudo_start not in PSEUDO_STARTS[:2]:
+        raise ValueError(f"pseudo_start {pseudo_start!r}: the writers are zeroed by the {PSEUDO_STARTS[:2]} starts")
     kinds = ("W2_op", "neg_W1_pp") + (("W2_po",) if pseudo_start == "zero" else ())
     zeroed = []
     for name, block in module.named_modules():
@@ -124,18 +136,23 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
                      norm_compensation: bool = True, zero_writers: bool = True) -> dict[str, list[str]]:
     """Load the stock state dict `stock` (same key names as `model` with pseudo_channels = 0) into `model`.
 
-    pseudo_start: "zero" or "conv_layer_separation" (module docstring).
-    norm_compensation: the RMS statistic of every norm runs over ordinary and pseudo channels, so with zero pseudo
-        channels it is smaller than the stock one by C / (C + Cp); scaling the ordinary norm weights by
-        sqrt(C / (C + Cp)) makes the loaded model start exactly as described above.
-    zero_writers: zero the pseudo writers (zero_pseudo_writers) after loading.
+    pseudo_start: "zero", "conv_layer_separation" or "symmetrised" (module docstring).
+    norm_compensation: the RMS statistic of every joint norm (pseudo_norm="joint") runs over ordinary and pseudo
+        channels, so with zero pseudo channels it is smaller than the stock one by C / (C + Cp); scaling the ordinary
+        norm weights by sqrt(C / (C + Cp)) makes the loaded model start exactly as described above. Paired norms
+        (pseudo_norm="pair") already use the stock statistic and are never compensated. Ignored by "symmetrised".
+    zero_writers: zero the pseudo writers (zero_pseudo_writers) after loading. Ignored by "symmetrised".
 
     Returns what was done, by kind: copied, ordinary rows of a grown tensor, W2 dropped, W2 moved into the pseudo
     blocks, new (left at their initialisation, at least in part), zeroed writers.
     """
     if pseudo_start not in PSEUDO_STARTS:
         raise ValueError(f"pseudo_start {pseudo_start!r}, expected one of {PSEUDO_STARTS}")
-    separated = pseudo_start == "conv_layer_separation"
+    symmetrised = pseudo_start == "symmetrised"
+    if symmetrised:              # the separation mapping (stock W2 in W2_op / W2_po, stock gates on pseudo), then ties
+        _check_symmetrised(model)
+        norm_compensation, zero_writers = False, False
+    separated = pseudo_start in ("conv_layer_separation", "symmetrised")
     target = model.state_dict(keep_vars=True)      # every name of every saved tensor (shared ones repeat)
     report = {"copied": [], "ordinary_rows": [], "w2_dropped": [], "w2_moved": [], "new": [], "zeroed_writers": []}
     done: set[int] = set()             # id() of target tensors already written (shared tensors have several names)
@@ -161,10 +178,10 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
             conv_role[id(mod.so2_conv_1)], conv_role[id(mod.so2_conv_2)] = 1, 2
             if separated and any(isinstance(m.fc, ParityMOLE) for c in (mod.so2_conv_1, mod.so2_conv_2)
                                  for m in c.so2_m_conv):
-                raise ValueError("pseudo_start='conv_layer_separation' moves the stock W2 experts into the pseudo "
+                raise ValueError(f"pseudo_start={pseudo_start!r} moves the stock W2 experts into the pseudo "
                                  "blocks, which needs them to share the stock experts (pseudo_num_experts None)")
             if separated and mod.so2_conv_1.m_output_pseudo_channels != mod.so2_conv_1.m_output_channels:
-                raise ValueError(f"pseudo_start='conv_layer_separation' needs pseudo_hidden_channels = hidden_channels"
+                raise ValueError(f"pseudo_start={pseudo_start!r} needs pseudo_hidden_channels = hidden_channels"
                                  f" ({mod.so2_conv_1.m_output_channels}), got "
                                  f"{mod.so2_conv_1.m_output_pseudo_channels}")
 
@@ -237,7 +254,7 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
             for suffix in ("weight", "bias"):
                 copy_rows(f"{pre}mlp.{last}.{suffix}", [(0, 0, 2 * mod.channels)])
         elif isinstance(mod, EquivariantRMSNormArraySphericalHarmonicsV2) and mod.pseudo_channels > 0:
-            if norm_compensation and mod.affine:
+            if norm_compensation and mod.affine and mod.pseudo_norm == "joint":
                 key = f"{pre}affine_weight"
                 factor = math.sqrt(mod.num_channels / (mod.num_channels + mod.pseudo_channels))
                 target[key].copy_(stock_tensor(key, target[key]) * factor)
@@ -262,4 +279,101 @@ def load_stock_state(model: nn.Module, stock: dict[str, torch.Tensor], *, pseudo
         raise KeyError(f"stock tensors with no place in the new model: {unused[:5]} ({len(unused)} in all)")
     if zero_writers:
         report["zeroed_writers"] = zero_pseudo_writers(model, pseudo_start)
+    if symmetrised:
+        report["tied"] = _tie_pseudo_to_ordinary(model)
     return report
+
+
+def _check_symmetrised(model: nn.Module) -> None:
+    """The settings pseudo_start="symmetrised" needs (module docstring), with a clear error for each."""
+    backbones = [m for m in model.modules() if isinstance(m, eSCNMDBackbone) and m.pseudo_channels > 0]
+    if not backbones:
+        raise ValueError("pseudo_start='symmetrised' needs a uma_o3 backbone with pseudo channels")
+    for b in backbones:
+        need = {"pseudo_channels": (b.pseudo_channels, b.sphere_channels),
+                "pseudo_hidden_channels": (b.pseudo_hidden_channels, b.hidden_channels),
+                "pseudo_num_experts": (getattr(b, "pseudo_num_experts", None), None),
+                "pseudo_gate": (b.pseudo_gate, "parity"), "pseudo_scalar_act": (b.pseudo_scalar_act, "pair"),
+                "pseudo_norm": (b.pseudo_norm, "pair")}
+        bad = {k: v for k, (v, want) in need.items() if v != want}
+        if bad:
+            raise ValueError(f"pseudo_start='symmetrised' needs pseudo widths equal to the ordinary ones, shared "
+                             f"experts and the parity nonlinearities: {', '.join(f'{k}={need[k][1]!r} (got {v!r})' for k, v in bad.items())}")
+    for name, mod in model.named_modules():
+        if isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0 and mod.pseudo_l0 != "none":
+            raise ValueError(f"pseudo_start='symmetrised' needs the stock FiLM form (pseudo_l0='none'): {name}")
+        if isinstance(mod, ParityUMAGate) and mod.act.scalar_act != "pair":
+            raise ValueError(f"pseudo_start='symmetrised' needs the head's pseudo_scalar_act='pair': {name}")
+
+
+@torch.no_grad()
+def _tie_pseudo_to_ordinary(model: nn.Module) -> list[str]:
+    """pseudo_start="symmetrised", after the separation mapping: set every pseudo tensor to its ordinary twin (module
+    docstring). Every source is a tensor of the loaded model, so experts (MOLE `weights`) are tied expert by expert.
+    Returns the names of the tied modules."""
+    tied = []
+
+    def copy_rows(dst, src, pairs):            # (dst start, src start, length) along the output rows
+        for d, s_, n in pairs:
+            _rows(dst, d, n).copy_(_rows(src, s_, n))
+
+    for name, mod in model.named_modules():
+        if isinstance(mod, Edgewise) and mod.pseudo_channels > 0:
+            for role, conv in ((1, mod.so2_conv_1), (2, mod.so2_conv_2)):
+                # m > 0: the separation start filled W2_op (conv1) or W2_po (conv2); the other gets the same W2
+                for m_conv in conv.so2_m_conv:
+                    b = _fc_blocks(m_conv)
+                    (b["W2_po"] if role == 1 else b["W2_op"]).copy_(b["W2_op"] if role == 1 else b["W2_po"])
+                    b["neg_W1_pp"].copy_(-b["W1_oo"])
+                # m = 0: fc_m0_p = the m = 0 output rows of fc_m0 (no bias), after the gate rows in conv1
+                w = _weight(conv.fc_m0)
+                extra = conv.extra_m0_output_channels or 0
+                _weight(conv.fc_m0_p).copy_(_rows(w, extra, w.shape[-2] - extra))
+                if role == 1:
+                    lmax, h, hp = conv.lmax, conv.m_output_channels, conv.m_output_pseudo_channels
+                    # odd gate logits = the ordinary gate rows (no bias); layout (lmax, H) from (lmax, H + Hp)
+                    copy_rows(_weight(conv.fc_m0_p_gate), w, [(l * h, l * (h + hp), h) for l in range(lmax)])
+                    # radial weights of the pseudo inputs = those of their ordinary twins
+                    last = [m for m in conv.rad_func.modules() if isinstance(m, nn.Linear)][-1]
+                    c, cp = conv.sphere_channels, conv.pseudo_channels
+                    pairs = [(conv.fc_m0.in_features, 0, conv.fc_m0.in_features)]
+                    start = conv.fc_m0.in_features + conv.fc_m0_p.in_features
+                    for m_conv in conv.so2_m_conv:
+                        L = m_conv.num_coefficients
+                        pairs += [(start + l * (c + cp) + c, start + l * (c + cp), c) for l in range(L)]
+                        start += L * (c + cp)
+                    for t in (last.weight, last.bias):
+                        copy_rows(t, t, pairs)
+            tied.append(f"{name} (conv1, conv2)")
+        elif isinstance(mod, SpectralAtomwise) and mod.pseudo_channels > 0:
+            lmax, h, hp = mod.lmax, mod.hidden_channels, mod.pseudo_hidden_channels
+            lin = mod.scalar_mlp[0]
+            for t in (lin.weight, lin.bias):          # each pseudo channel's own gate = its twin's
+                copy_rows(t, t, [(l * (h + hp) + h, l * (h + hp), h) for l in range(lmax)])
+            copy_rows(mod.scalar_mlp_p.weight, lin.weight, [(l * h, l * (h + hp), h) for l in range(lmax)])
+            for so3 in (mod.so3_linear_1, mod.so3_linear_2):
+                so3.weight_p.copy_(so3.weight)
+            tied.append(name)
+        elif isinstance(mod, EquivariantRMSNormArraySphericalHarmonicsV2) and mod.pseudo_channels > 0 and mod.affine:
+            mod.affine_weight_p.copy_(mod.affine_weight)
+            tied.append(name)
+        elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0:
+            last = mod.mlp[-1]                         # rows [bias C | scale C | scale_p Cp]
+            for t in (last.weight, last.bias):
+                copy_rows(t, t, [(2 * mod.channels, mod.channels, mod.pseudo_channels)])
+            tied.append(name)
+        elif isinstance(mod, VelocityHead) and mod.head_pseudo:
+            c, cp = mod.sphere_channels, mod.pseudo_channels
+            mod.time_scale_p[0].load_state_dict(mod.time_mlp[0].state_dict())
+            for t, src in ((mod.time_scale_p[-1].weight, mod.time_mlp[-1].weight),
+                           (mod.time_scale_p[-1].bias, mod.time_mlp[-1].bias)):
+                copy_rows(t, src, [(0, c, cp)])        # the scale rows of time_mlp
+            for layer in mod.layers:
+                if isinstance(layer, ParityUMAGate):
+                    layer.gate_proj_own_p.weight.copy_(layer.gate_proj.weight[:cp])
+                    layer.gate_proj_own_p.bias.copy_(layer.gate_proj.bias[:cp])
+                    layer.gate_proj_odd.weight.copy_(layer.gate_proj.weight[:, :cp])
+                else:
+                    layer.weight_p.copy_(layer.weight)
+            tied.append(name)
+    return tied

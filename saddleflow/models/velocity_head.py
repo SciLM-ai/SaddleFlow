@@ -95,6 +95,30 @@ class UMAGate(nn.Module):
         return out_l0
 
 
+class ParityUMAGate(nn.Module):
+    """UMAGate on [ordinary (C) | pseudo (Cp)] l <= 1 features (VelocityHead with head_pseudo=True), through
+    ParityGateActivation: even logits `gate_proj(e0)` (as UMAGate) and `gate_proj_own_p(e0)` (each pseudo channel's
+    own gate), odd logits `gate_proj_odd(o0)` (no bias, zero at init)."""
+
+    def __init__(self, sphere_channels: int, pseudo_channels: int, scalar_act: str = "odd"):
+        super().__init__()
+        from saddleflow.models.uma_o3.nn.activation import ParityGateActivation
+
+        self.sphere_channels, self.pseudo_channels = sphere_channels, pseudo_channels
+        self.gate_proj = nn.Linear(sphere_channels, sphere_channels)
+        self.gate_proj_own_p = nn.Linear(sphere_channels, pseudo_channels)
+        self.gate_proj_odd = nn.Linear(pseudo_channels, sphere_channels, bias=False)
+        nn.init.zeros_(self.gate_proj_odd.weight)
+        self.act = ParityGateActivation(1, 1, sphere_channels, pseudo_channels, m_prime=False,
+                                        logit_act="identity", scalar_act=scalar_act)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        e0, o0 = x[:, 0, :].split((self.sphere_channels, self.pseudo_channels), dim=-1)
+        # lmax = 1: one l row, so the (l, C + Cp) even layout is a plain concatenation
+        z = torch.cat((self.gate_proj(e0), self.gate_proj_own_p(e0), self.gate_proj_odd(o0)), dim=-1)
+        return self.act(z, x)
+
+
 class VelocityHead(nn.Module):
     """Equivariant velocity head with optional partner-conditional injection.
 
@@ -150,7 +174,17 @@ class VelocityHead(nn.Module):
         identity_force_init: bool = False,
         source_channels: int = 0,
         source_conditioning: bool = False,
+        head_pseudo: bool = False,
+        pseudo_channels: int = 0,
+        pseudo_scalar_act: str = "odd",
     ):
+        """head_pseudo: also read the backbone's pseudo channels (`x_pseudo` in forward, l <= 1, pseudo_channels of
+        them) and carry [ordinary | pseudo] through the layers: pseudo l = 0 untouched by time and pseudo l = 1 scaled
+        by (1 + time_scale_p(t)) (the stock FiLM form), SO3_Linear with pseudo weights and ParityUMAGate (with the
+        backbone's pseudo_scalar_act). `final` reads the ordinary channels: it is linear and its bias touches only
+        l = 0, so the l = 1 part of the half-sum of the stock head on both mirror images is `final` of the ordinary
+        part. For the unconditional recipe only (no delta, force, endpoint, dimer, energy, curvature or source inputs).
+        """
         super().__init__()
         assert depth >= 1
         assert input_lmax >= 1, "VelocityHead needs l=1 channels to emit (N, 3)"
@@ -298,10 +332,37 @@ class VelocityHead(nn.Module):
             nn.init.zeros_(self.energy_mlp[-1].weight)
             nn.init.zeros_(self.energy_mlp[-1].bias)
 
+        self.head_pseudo = bool(head_pseudo)
+        self.pseudo_channels = int(pseudo_channels) if self.head_pseudo else 0
+        if self.head_pseudo:
+            extras = dict(delta_endpoint_channels=delta_endpoint_channels, force_field_channels=force_field_channels,
+                          endpoint_features_enabled=endpoint_features_enabled, dimer_force_channels=dimer_force_channels,
+                          x_input_channel_factor=x_input_channel_factor > 1, energy_conditioning=energy_conditioning,
+                          curvature_conditioning=curvature_conditioning, source_channels=source_channels)
+            if pseudo_channels <= 0 or any(extras.values()):
+                raise ValueError(f"head_pseudo needs pseudo_channels > 0 ({pseudo_channels}) and none of "
+                                 f"{[k for k, v in extras.items() if v]}")
+            from saddleflow.models.uma_o3.nn.so3_layers import SO3_Linear as ParitySO3Linear
+
+            # the pseudo l = 1 time scale: like time_mlp, zero-initialised last layer (identity at init)
+            self.time_scale_p = nn.Sequential(
+                nn.Linear(time_embed_dim, time_mlp_hidden),
+                nn.SiLU(),
+                nn.Linear(time_mlp_hidden, self.pseudo_channels),
+            )
+            nn.init.zeros_(self.time_scale_p[-1].weight)
+            nn.init.zeros_(self.time_scale_p[-1].bias)
+
         self.layers = nn.ModuleList()
         for _ in range(depth - 1):
-            self.layers.append(SO3_Linear(sphere_channels, sphere_channels, lmax=1))
-            self.layers.append(UMAGate(sphere_channels, lmax=1))
+            if self.head_pseudo:
+                self.layers.append(ParitySO3Linear(sphere_channels, sphere_channels, lmax=1,
+                                                   pseudo_in_features=self.pseudo_channels,
+                                                   pseudo_out_features=self.pseudo_channels))
+                self.layers.append(ParityUMAGate(sphere_channels, self.pseudo_channels, pseudo_scalar_act))
+            else:
+                self.layers.append(SO3_Linear(sphere_channels, sphere_channels, lmax=1))
+                self.layers.append(UMAGate(sphere_channels, lmax=1))
         self.final = SO3_Linear(sphere_channels, 1, lmax=1)
         if self.source_channels:
             # Both source-study arms have identical capacity/initialization.
@@ -420,6 +481,7 @@ class VelocityHead(nn.Module):
         energy_scalars: torch.Tensor | None = None,
         curvature_scalars: torch.Tensor | None = None,
         source_delta: torch.Tensor | None = None,
+        x_pseudo: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -435,7 +497,11 @@ class VelocityHead(nn.Module):
         Returns:
             (N, 3) velocity vectors (un-masked, un-CoM-projected — downstream
             flow code applies `v[fixed] = 0` and CoM subtraction on mobile atoms).
+            x_pseudo: the backbone's `node_embedding_pseudo`; required with head_pseudo, ignored otherwise (so call
+                sites can always pass `emb.get("node_embedding_pseudo")`).
         """
+        if self.head_pseudo and x_pseudo is None:
+            raise ValueError("a head_pseudo head needs x_pseudo (the backbone's node_embedding_pseudo)")
         if (delta_endpoint is None) != (self.delta_endpoint_channels == 0):
             raise ValueError(
                 "delta_endpoint must be provided iff delta_endpoint_channels > 0; "
@@ -544,9 +610,16 @@ class VelocityHead(nn.Module):
         h_l1 = x_l01[:, 1:, :] * t_gate_per_atom.unsqueeze(1)   # (N, 3, C)
         h = torch.cat([h_l0, h_l1], dim=1)                       # (N, 4, C)
 
+        if self.head_pseudo:                                     # [ordinary | pseudo]; no time bias on pseudo
+            p = get_l_component_range(x_pseudo, l_min=0, l_max=1)
+            p_gate = 1.0 + self.time_scale_p(t_emb)
+            p_gate = p_gate[batch_idx] if batch_idx is not None else p_gate.expand(p.shape[0], -1)
+            p = torch.cat([p[:, :1], p[:, 1:] * p_gate.unsqueeze(1)], dim=1)
+            h = torch.cat([h, p], dim=2)                         # (N, 4, C + Cp)
+
         for layer in self.layers:
             h = layer(h)
-        out = self.final(h)  # (N, 4, 1)
+        out = self.final(h[..., : self.sphere_channels])  # (N, 4, 1)
         v = out[:, 1:4, :].reshape(-1, 3)
 
         # Mode 1 v4 — force-residual at output. v_out = v_raw − α · F. Force

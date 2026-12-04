@@ -105,6 +105,7 @@ class TimeFiLMBackbone(nn.Module):
         inject_hint: bool = False,
         inject_flag: bool = False,
         conv_layer_separation: bool = False,
+        pseudo_film_l0: str = "scale",
     ):
         """Args:
             inject_force: if True, ALSO apply a per-injection-point ForceFiLM
@@ -117,6 +118,8 @@ class TimeFiLMBackbone(nn.Module):
                 each edge message keeps only its mirror-commuting part (saddleflow.models.conv_layer_separation):
                 the backbone is mirror-equivariant by construction with every weight kept and no new parameters.
                 At init the wrapper is then not the backbone itself but its mirror-symmetrised version.
+            pseudo_film_l0: with a uma_o3 backbone, TimeFiLM's pseudo_l0 ("scale": pseudo channels scaled at every l;
+                "none": at l >= 1 only, the stock form).
         """
         super().__init__()
         self.backbone = backbone
@@ -145,6 +148,7 @@ class TimeFiLMBackbone(nn.Module):
                 time_embed_dim=time_embed_dim,
                 time_mlp_hidden=time_mlp_hidden,
                 pseudo_channels=getattr(backbone, "pseudo_channels", 0),
+                pseudo_l0=pseudo_film_l0,
             )
             for _ in self.inject_block_indices
         ])

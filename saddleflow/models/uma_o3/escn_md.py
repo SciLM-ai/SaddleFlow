@@ -71,7 +71,7 @@ from fairchem.core.units.mlip_unit.api.inference import (
 )
 from fairchem.core.units.mlip_unit.mlip_unit import OutputSpec, Task
 
-from saddleflow.models.uma_o3.escn_md_block import eSCNMD_Block
+from saddleflow.models.uma_o3.escn_md_block import check_pseudo_options, eSCNMD_Block, zero_parity_gate_
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -317,6 +317,11 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         # parity (O(3)) extension: number of pseudo node channels and pseudo hidden edge channels
         pseudo_channels: int = 0,
         pseudo_hidden_channels: int | None = None,
+        # parity nonlinearities (escn_md_block.check_pseudo_options): the pseudoscalar gate, the paired l = 0
+        # activation and the paired norm. The defaults are the original uma_o3.
+        pseudo_gate: str = "ordinary",
+        pseudo_scalar_act: str = "odd",
+        pseudo_norm: str = "joint",
     ) -> None:
         super().__init__()
         # Parity: with pseudo_channels > 0 every block carries pseudo features after the ordinary ones
@@ -332,6 +337,8 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             raise ValueError("pseudo_channels and pseudo_hidden_channels must both be zero or both positive")
         if pseudo_channels > 0 and execution_mode != "general":
             raise ValueError(f"pseudo channels need execution_mode='general', not {execution_mode}")
+        check_pseudo_options(pseudo_channels, pseudo_gate, pseudo_scalar_act, pseudo_norm)
+        self.pseudo_gate, self.pseudo_scalar_act, self.pseudo_norm = pseudo_gate, pseudo_scalar_act, pseudo_norm
         self.max_num_elements = max_num_elements
         self.lmax = lmax
         self.mmax = mmax
@@ -518,6 +525,9 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 backend=self.backend,
                 pseudo_channels=self.pseudo_channels,
                 pseudo_hidden_channels=self.pseudo_hidden_channels,
+                pseudo_gate=self.pseudo_gate,
+                pseudo_scalar_act=self.pseudo_scalar_act,
+                pseudo_norm=self.pseudo_norm,
             )
             self.blocks.append(block)
 
@@ -526,6 +536,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             lmax=self.lmax,
             num_channels=self.sphere_channels,
             pseudo_channels=self.pseudo_channels,
+            pseudo_norm=self.pseudo_norm,
         )
 
         coefficient_index = self.SO3_grid["lmax_lmax"].mapping.coefficient_idx(
@@ -533,6 +544,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         )
         self.register_buffer("coefficient_index", coefficient_index, persistent=False)
         match_split_init_(self, mole=False)
+        zero_parity_gate_(self)       # the odd gate logits start at zero (again after any conversion to experts)
 
     def balance_channels(
         self,

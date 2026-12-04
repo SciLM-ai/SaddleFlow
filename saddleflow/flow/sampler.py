@@ -467,6 +467,7 @@ def sample_saddles(
                 endpoint_features=endpoint_features_all_inf,
                 dimer_force=(dimer_force_all_inf if head_dimer_feature else None),
                 energy_scalars=energy_scalars_all,
+                x_pseudo=feat.get("node_embedding_pseudo"),
                 **source_kwargs,
             )
             # v7-4: per-atom α from DimerAlphaMLP applied to per-atom F_dimer.

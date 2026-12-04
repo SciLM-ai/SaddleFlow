@@ -25,6 +25,7 @@ from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import conditional_grad
 from fairchem.core.models.base import HeadInterface
 from saddleflow.models.uma_o3.escn_md import eSCNMDBackbone, resolve_dataset_mapping
+from saddleflow.models.uma_o3.escn_md_block import zero_parity_gate_
 from saddleflow.models.uma_o3.nn.pseudo_experts import convert_pseudo_experts
 from saddleflow.models.uma_o3.nn.so2_layers import match_split_init_
 from fairchem.core.models.uma.nn.mole import (
@@ -79,6 +80,9 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
         super().__init__(**kwargs)
         self.parent_kwargs = kwargs
         self.num_experts = num_experts
+        if moe_single and num_experts > 0 and self.pseudo_gate == "parity":
+            # moe_single shares layers by (in, out, bias) shape: fc_m0_p_gate could alias another bias-free layer
+            raise ValueError("pseudo_gate='parity' is not supported with moe_single")
         self.model_version = model_version
         if num_experts > 0:
             convert_model_to_MOLE_model(
@@ -100,6 +104,7 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
             if self.pseudo_channels == 0:
                 raise ValueError("pseudo_num_experts needs pseudo channels (pseudo_channels > 0)")
             convert_pseudo_experts(self, pseudo_num_experts)
+        zero_parity_gate_(self)       # the expert conversions above make fresh weights
 
     def merge_MOLE_model(self, data):
         if self.num_experts == 0:

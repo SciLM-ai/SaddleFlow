@@ -622,13 +622,16 @@ class SO2_Convolution(torch.nn.Module):
         extra_m0_output_channels: int | None = None,
         pseudo_channels: int = 0,
         m_output_pseudo_channels: int = 0,
+        extra_m0_pseudo_output_channels: int | None = None,
     ) -> None:
         """Parity: with pseudo_channels > 0 the input is [ordinary (sphere_channels) | pseudo
         (pseudo_channels)] along channels and the output is [ordinary (m_output_channels) | pseudo
         (m_output_pseudo_channels)]. m = 0 mixes ordinary with ordinary (`fc_m0`, with bias) and pseudo with
         pseudo (`fc_m0_p`, no bias); m > 0 is one matmul per order on [ordinary | pseudo], described in
         SO2_m_Conv. The radial function also scales the pseudo inputs. The extra m = 0 outputs (the gates)
-        are computed from the ordinary inputs only."""
+        are computed from the ordinary inputs (`fc_m0`); with extra_m0_pseudo_output_channels set (pseudo_gate=
+        "parity"), `fc_m0_p_gate` (no bias) also maps the radial-weighted pseudo m = 0 inputs, each a pseudoscalar
+        of the bond, to that many odd gate logits, appended after the extra outputs of `fc_m0`."""
         super().__init__()
         self.sphere_channels = sphere_channels
         self.m_output_channels = m_output_channels
@@ -662,6 +665,15 @@ class SO2_Convolution(torch.nn.Module):
                 bias=False,
             )
             num_channels_rad = num_channels_rad + self.fc_m0_p.in_features
+        self.extra_m0_pseudo_output_channels = extra_m0_pseudo_output_channels
+        if extra_m0_pseudo_output_channels:
+            if self.pseudo_channels == 0 or self.extra_m0_output_channels is None:
+                raise ValueError("extra_m0_pseudo_output_channels needs pseudo channels and extra_m0_output_channels")
+            # a separate layer, not more rows of fc_m0_p, so old state dicts load; it reads the same radial-weighted
+            # input as fc_m0_p, so the radial function does not change. No bias: its outputs must flip sign.
+            self.fc_m0_p_gate = Linear(
+                (self.lmax + 1) * self.pseudo_channels, extra_m0_pseudo_output_channels, bias=False
+            )
 
         # SO(2) convolution for non-zero m
         self.so2_m_conv = nn.ModuleList()
@@ -778,6 +790,8 @@ class SO2_Convolution(torch.nn.Module):
                 ),
                 -1,
             )
+        if self.extra_m0_pseudo_output_channels:
+            x_0_extra = torch.cat((x_0_extra, self.fc_m0_p_gate(x_0_p)), dim=-1)  # odd gate logits
         x_0_p = self.fc_m0_p(x_0_p)
 
         # m > 0: one matmul per order on xi = [o | i p] (see SO2_m_Conv)

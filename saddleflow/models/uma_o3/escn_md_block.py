@@ -21,6 +21,7 @@ from typing_extensions import Literal
 from fairchem.core.common import gp_utils
 from saddleflow.models.uma_o3.nn.activation import (
     GateActivation,
+    ParityGateActivation,
     SeparableS2Activation_M,
 )
 from saddleflow.models.uma_o3.nn.layer_norm import (
@@ -39,6 +40,47 @@ def set_mole_ac_start_index(module: nn.Module, index: int) -> None:
     for submodule in module.modules():
         if isinstance(submodule, MOLE):
             submodule.global_mole_tensors.ac_start_idx = index
+
+
+PSEUDO_GATES = ("ordinary", "parity")
+PSEUDO_SCALAR_ACTS = ("odd", "pair")
+PSEUDO_NORMS = ("joint", "pair")
+
+
+def check_pseudo_options(pseudo_channels: int, pseudo_gate: str, pseudo_scalar_act: str, pseudo_norm: str) -> None:
+    """The nonlinearity switches of uma_o3 (see ParityGateActivation and the paired norm); all but the defaults need
+    pseudo channels."""
+    for name, value, allowed in (("pseudo_gate", pseudo_gate, PSEUDO_GATES),
+                                 ("pseudo_scalar_act", pseudo_scalar_act, PSEUDO_SCALAR_ACTS),
+                                 ("pseudo_norm", pseudo_norm, PSEUDO_NORMS)):
+        if value not in allowed:
+            raise ValueError(f"{name} {value!r}, expected one of {allowed}")
+        if value != allowed[0] and pseudo_channels == 0:
+            raise ValueError(f"{name}={value!r} needs pseudo channels (pseudo_channels > 0)")
+
+
+def _parity_gate(lmax, mmax, h, hp, m_prime, logit_act, pseudo_gate, pseudo_scalar_act):
+    """The gate of a uma_o3 block: GateActivation unless the pseudoscalar gate or the paired l = 0 activation is on."""
+    if pseudo_gate == "ordinary" and pseudo_scalar_act == "odd":
+        return None
+    return ParityGateActivation(lmax, mmax, h, hp, m_prime=m_prime, logit_act=logit_act,
+                                scalar_act=pseudo_scalar_act, odd_logits=pseudo_gate == "parity")
+
+
+@torch.no_grad()
+def zero_parity_gate_(module: nn.Module) -> list[str]:
+    """Zero the weights that make the odd gate logits (conv1's `fc_m0_p_gate`, the feed-forward `scalar_mlp_p`), so
+    a pseudo_gate="parity" model computes what the pseudo_gate="ordinary" one with the same other weights does. Called
+    at the end of the backbone's construction, after any conversion to experts (which makes fresh weights)."""
+    zeroed = []
+    for name, mod in module.named_modules():
+        layer = getattr(mod, "fc_m0_p_gate", None) if isinstance(mod, SO2_Convolution) else None
+        if layer is None and isinstance(mod, SpectralAtomwise):
+            layer = getattr(mod, "scalar_mlp_p", None)
+        if layer is not None:
+            (layer.weights if hasattr(layer, "weights") else layer.weight).zero_()
+            zeroed.append(name)
+    return zeroed
 
 
 @fused_on_cuda
@@ -68,6 +110,8 @@ class Edgewise(torch.nn.Module):
         act_type: Literal["gate", "s2"] = "gate",
         pseudo_channels: int = 0,
         pseudo_hidden_channels: int = 0,
+        pseudo_gate: str = "ordinary",
+        pseudo_scalar_act: str = "odd",
     ):
         super().__init__()
 
@@ -89,8 +133,12 @@ class Edgewise(torch.nn.Module):
         self.SO3_grid = SO3_grid
         self.act_type = act_type
 
+        # parity: the pseudoscalar gate takes lmax * H odd logits from conv1's pseudo m = 0 inputs (fc_m0_p_gate)
+        self.pseudo_gate = pseudo_gate
+        extra_m0_pseudo_output_channels = self.lmax * hidden_channels if pseudo_gate == "parity" else None
         if self.act_type == "gate":
-            self.act = GateActivation(
+            self.act = _parity_gate(self.lmax, self.mmax, self.hidden_channels, self.pseudo_hidden_channels, True,
+                                    "identity", pseudo_gate, pseudo_scalar_act) or GateActivation(
                 lmax=self.lmax,
                 mmax=self.mmax,
                 num_channels=self.hidden_channels,
@@ -123,6 +171,7 @@ class Edgewise(torch.nn.Module):
             extra_m0_output_channels=extra_m0_output_channels,
             pseudo_channels=2 * self.pseudo_channels,
             m_output_pseudo_channels=self.pseudo_hidden_channels,
+            extra_m0_pseudo_output_channels=extra_m0_pseudo_output_channels,
         )
         self.so2_conv_2 = SO2_Convolution(
             self.hidden_channels,
@@ -249,6 +298,8 @@ class SpectralAtomwise(torch.nn.Module):
         SO3_grid: SO3_Grid,
         pseudo_channels: int = 0,
         pseudo_hidden_channels: int = 0,
+        pseudo_gate: str = "ordinary",
+        pseudo_scalar_act: str = "odd",
     ):
         super().__init__()
         self.sphere_channels = sphere_channels
@@ -278,12 +329,18 @@ class SpectralAtomwise(torch.nn.Module):
             pseudo_in_features=self.pseudo_channels,
             pseudo_out_features=self.pseudo_hidden_channels,
         )
-        self.act = GateActivation(
+        # parity: the gate applies scalar_mlp's SiLU itself (logit_act="silu"), so that the odd logits from the
+        # pseudo l = 0 channels (scalar_mlp_p, no bias, zero at init) enter before it, as in the stock gate
+        self.pseudo_gate = pseudo_gate
+        self.act = _parity_gate(self.lmax, self.lmax, self.hidden_channels, self.pseudo_hidden_channels, False,
+                                "silu", pseudo_gate, pseudo_scalar_act) or GateActivation(
             lmax=self.lmax,
             mmax=self.lmax,
             num_channels=self.hidden_channels,
             pseudo_channels=self.pseudo_hidden_channels,
         )
+        if pseudo_gate == "parity":
+            self.scalar_mlp_p = nn.Linear(self.pseudo_channels, self.lmax * self.hidden_channels, bias=False)
         self.so3_linear_2 = SO3_Linear(
             self.hidden_channels,
             self.sphere_channels,
@@ -293,9 +350,14 @@ class SpectralAtomwise(torch.nn.Module):
         )
 
     def forward(self, x):
-        gating_scalars = self.scalar_mlp(
-            x.narrow(1, 0, 1).narrow(2, 0, self.sphere_channels)
-        )
+        x0 = x.narrow(1, 0, 1)
+        if isinstance(self.act, ParityGateActivation):
+            gating_scalars = self.scalar_mlp[0](x0.narrow(2, 0, self.sphere_channels))  # pre-SiLU
+            if self.pseudo_gate == "parity":
+                z_odd = self.scalar_mlp_p(x0.narrow(2, self.sphere_channels, self.pseudo_channels))
+                gating_scalars = torch.cat((gating_scalars, z_odd), dim=-1)
+        else:
+            gating_scalars = self.scalar_mlp(x0.narrow(2, 0, self.sphere_channels))
         x = self.so3_linear_1(x)
         x = self.act(gating_scalars, x)
         x = self.so3_linear_2(x)
@@ -354,6 +416,9 @@ class eSCNMD_Block(torch.nn.Module):
         backend: ExecutionBackend,
         pseudo_channels: int = 0,
         pseudo_hidden_channels: int = 0,
+        pseudo_gate: str = "ordinary",
+        pseudo_scalar_act: str = "odd",
+        pseudo_norm: str = "joint",
     ) -> None:
         super().__init__()
         self.sphere_channels = sphere_channels
@@ -370,6 +435,7 @@ class eSCNMD_Block(torch.nn.Module):
             lmax=self.lmax,
             num_channels=sphere_channels,
             pseudo_channels=pseudo_channels,
+            pseudo_norm=pseudo_norm,
         )
 
         self.edge_wise = Edgewise(
@@ -386,6 +452,8 @@ class eSCNMD_Block(torch.nn.Module):
             backend=backend,
             pseudo_channels=pseudo_channels,
             pseudo_hidden_channels=pseudo_hidden_channels,
+            pseudo_gate=pseudo_gate,
+            pseudo_scalar_act=pseudo_scalar_act,
         )
 
         self.norm_2 = get_normalization_layer(
@@ -393,6 +461,7 @@ class eSCNMD_Block(torch.nn.Module):
             lmax=self.lmax,
             num_channels=sphere_channels,
             pseudo_channels=pseudo_channels,
+            pseudo_norm=pseudo_norm,
         )
 
         if ff_type == "spectral":
@@ -404,6 +473,8 @@ class eSCNMD_Block(torch.nn.Module):
                 SO3_grid=SO3_grid,
                 pseudo_channels=pseudo_channels,
                 pseudo_hidden_channels=pseudo_hidden_channels,
+                pseudo_gate=pseudo_gate,
+                pseudo_scalar_act=pseudo_scalar_act,
             )
         elif ff_type == "grid":
             self.atom_wise = GridAtomwise(

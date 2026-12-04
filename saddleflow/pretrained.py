@@ -68,6 +68,9 @@ class SaddleFlow(nn.Module):
     flag of the displaced atoms (`flag`), whether its conv layers are separated (`conv_layer_separation`, absent
     for no; saddleflow.models.conv_layer_separation) and whether it takes a soft-mode condition (`soft_condition`,
     absent for no; saddleflow.flow.soft_modes). `mode` says which of the conv-layer variants the loaded model runs.
+    A uma_o3 backbone (`pseudo_channels` > 0 in `backbone`) may also set its nonlinearity switches there
+    (`pseudo_gate`, `pseudo_scalar_act`, `pseudo_norm`), and at the top level `pseudo_film_l0` (TimeFiLM's
+    pseudo_l0) and `head_pseudo` (the parity velocity head); absent, each is the original uma_o3's behaviour.
     """
 
     def __init__(self, config: dict):
@@ -83,17 +86,27 @@ class SaddleFlow(nn.Module):
         self.backbone = TimeFiLMBackbone(raw, inject_block_indices=list(config["film_blocks"]),
                                          inject_force=False, inject_flag=bool(config.get("flag", False)),
                                          inject_hint=bool(config.get("soft_condition")),
-                                         conv_layer_separation=bool(config.get(SEPARATION_KEY, False)))
+                                         conv_layer_separation=bool(config.get(SEPARATION_KEY, False)),
+                                         pseudo_film_l0=config.get("pseudo_film_l0", "scale"))
+        head_pseudo = bool(config.get("head_pseudo", False))
         self.velocity_head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
-                                          depth=int(config["head_depth"]))
+                                          depth=int(config["head_depth"]), head_pseudo=head_pseudo,
+                                          pseudo_channels=getattr(raw, "pseudo_channels", 0) if head_pseudo else 0,
+                                          pseudo_scalar_act=config["backbone"].get("pseudo_scalar_act", "odd"))
         self.eval()
 
     @classmethod
     def from_pretrained(cls, repo_id_or_path: str = DEFAULT_REPO, *, revision: str | None = None,
                         device: str | torch.device | None = None, token: str | bool | None = None,
-                        cache_dir: str | None = None) -> SaddleFlow:
+                        cache_dir: str | None = None, add_parity_gate: bool = False) -> SaddleFlow:
         """Build the model from a Hub repository (default `SciLM/SaddleFlow`) or a local directory
-        holding `config.json` and `model.safetensors`."""
+        holding `config.json` and `model.safetensors`.
+
+        add_parity_gate: load a uma_o3 release saved without the pseudoscalar gate into a model with it
+        (pseudo_gate="parity"). The gate's weights (`fc_m0_p_gate`, `scalar_mlp_p`) are the only keys allowed to be
+        missing and stay at their zero initialisation, so the loaded model computes what the release does. The other
+        switches keep the release's values: its per-atom pseudo channels are not zero, so turning on the paired forms
+        would change its function."""
         from safetensors.torch import load_file
 
         path = Path(repo_id_or_path)
@@ -104,7 +117,12 @@ class SaddleFlow(nn.Module):
             kw = {"revision": revision, "token": token, "cache_dir": cache_dir}
             cfg_file = hf_hub_download(repo_id_or_path, CONFIG_NAME, **kw)
             w_file = hf_hub_download(repo_id_or_path, WEIGHTS_NAME, **kw)
-        model = cls(json.loads(Path(cfg_file).read_text()))
+        config = json.loads(Path(cfg_file).read_text())
+        if add_parity_gate:
+            if config["backbone"].get("pseudo_channels", 0) <= 0:
+                raise ValueError("add_parity_gate needs a uma_o3 release (pseudo_channels > 0)")
+            config["backbone"] = {**config["backbone"], "pseudo_gate": "parity"}
+        model = cls(config)
         state = load_file(str(w_file))
         if any(".fc_p." in k for k in state):
             # a uma_o3 release saved before the merged layout of its SO(2) convolutions
@@ -115,6 +133,8 @@ class SaddleFlow(nn.Module):
             raise RuntimeError(f"unexpected keys in {w_file}: {unexpected[:5]}")
         # The time-FiLM wrapper keeps a `film` alias of its last FiLM; nothing else may be missing.
         missing = [k for k in missing if not k.startswith("backbone.film.")]
+        if add_parity_gate:         # the new gate weights, left at zero (the function is the release's)
+            missing = [k for k in missing if not any(f".{n}." in k for n in ("fc_m0_p_gate", "scalar_mlp_p"))]
         if missing:
             raise RuntimeError(f"missing keys in {w_file}: {missing[:5]}")
         if device is None:
@@ -167,8 +187,8 @@ class SaddleFlow(nn.Module):
             data = [build_atomic_data(x, r["Z"], r["cell"], r["task_name"], r["charge"], r["spin"], r["fixed"])
                     for x, r in zip(xs, recs)]
             batch = data_list_collater(data, otf_graph=True).to(dev)
-            h = self.backbone(batch, t, batch.batch, hint=hint, flag=flag)["node_embedding"]
-            v = self.velocity_head(h, t, batch.batch)
+            emb = self.backbone(batch, t, batch.batch, hint=hint, flag=flag)
+            v = self.velocity_head(emb["node_embedding"], t, batch.batch, x_pseudo=emb.get("node_embedding_pseudo"))
             vs = torch.split(apply_output_projections(v, fixed, batch.batch, B).cpu().float(), sizes)
             if hook is not None:
                 vs = hook(xs, vs, k)

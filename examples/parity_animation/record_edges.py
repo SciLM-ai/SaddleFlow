@@ -208,7 +208,7 @@ def main():
             batch = data_list_collater(data, otf_graph=True).cuda()
             t = torch.zeros(1, device="cuda")
             emb = model.backbone(batch, t, batch.batch, flag=flag)
-            v = model.velocity_head(emb["node_embedding"], t, batch.batch)
+            v = model.velocity_head(emb["node_embedding"], t, batch.batch, x_pseudo=emb.get("node_embedding_pseudo"))
             v = apply_output_projections(v, rec["fixed"].cuda(), batch.batch, 1)
         for b in BLOCKS:
             del raw.blocks[b].edge_wise.forward_chunk

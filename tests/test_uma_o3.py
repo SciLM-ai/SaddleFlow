@@ -72,15 +72,29 @@ def _parity_sign(lmax):
     return torch.cat([torch.full((2 * l + 1,), (-1.0) ** l) for l in range(lmax + 1)])[None, :, None]
 
 
+PARITY_GATE_LAYERS = ("fc_m0_p_gate", "scalar_mlp_p", "gate_proj_odd")   # the odd gate logits, zero at init
+
+
 class Model(torch.nn.Module):
-    def __init__(self, pseudo_channels, activation_checkpointing=True, seed=0, pseudo_num_experts=None):
+    """switches: the backbone's pseudo_gate, pseudo_scalar_act, pseudo_norm; film_l0 and head_pseudo for the FiLM
+    and the head. The odd gate logits get values of order one (not 0.01 as the other zero-initialised weights), so
+    that the equivariance tests exercise them."""
+
+    def __init__(self, pseudo_channels, activation_checkpointing=True, seed=0, pseudo_num_experts=None,
+                 film_l0="scale", head_pseudo=False, **switches):
         super().__init__()
         torch.manual_seed(seed)
         raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=activation_checkpointing,
-                                pseudo_channels=pseudo_channels, pseudo_num_experts=pseudo_num_experts)
-        self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_force=False)
-        self.head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3)
+                                pseudo_channels=pseudo_channels, pseudo_num_experts=pseudo_num_experts, **switches)
+        self.backbone = TimeFiLMBackbone(raw, inject_block_indices=[0, 1], inject_force=False, pseudo_film_l0=film_l0)
+        self.head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax, depth=3,
+                                 head_pseudo=head_pseudo, pseudo_channels=pseudo_channels if head_pseudo else 0,
+                                 pseudo_scalar_act=switches.get("pseudo_scalar_act", "odd"))
         _randomise_zero_params(self)
+        with torch.no_grad():
+            for n, p in self.named_parameters():
+                if any(f".{k}." in n for k in PARITY_GATE_LAYERS):
+                    p.normal_(0, 0.5)
         self.eval()
 
     @property
@@ -91,7 +105,7 @@ class Model(torch.nn.Module):
         batch = _batch(atoms)
         tt = torch.full((1,), t)
         emb = self.backbone(batch, tt, batch.batch)
-        return emb, self.head(emb["node_embedding"], tt, batch.batch)
+        return emb, self.head(emb["node_embedding"], tt, batch.batch, x_pseudo=emb.get("node_embedding_pseudo"))
 
 
 @pytest.fixture(scope="module", params=[True, False], ids=["checkpointing", "no-checkpointing"])
@@ -181,7 +195,7 @@ PSEUDO_BLOCKS = ("W2_po", "W2_op", "neg_W1_pp")     # the pseudo blocks of a mer
 def _pseudo_params(m):
     """Pseudo parameters by name, and the pseudo blocks of every merged m > 0 `fc` as "<name>[<block>]"."""
     out = {n: p for n, p in m.named_parameters()
-           if any(k in n for k in ("fc_m0_p.", "weight_p", "affine_weight_p"))}
+           if any(k in n for k in ("fc_m0_p.", "weight_p", "affine_weight_p", "fc_m0_p_gate.", "scalar_mlp_p."))}
     for name, mod in m.named_modules():
         if isinstance(mod, SO2_m_Conv) and mod.pseudo_channels > 0:
             for kind in PSEUDO_BLOCKS:
@@ -527,3 +541,242 @@ def test_parity_gate_checks_its_settings():
                    dict(pseudo_channels=4, scalar_act="silu")):
         with pytest.raises(ValueError):
             ParityGateActivation(2, 2, 6, **kwargs)
+
+
+def test_parity_gate_without_odd_logits_input():
+    """odd_logits=False (the paired l = 0 activation without the pseudoscalar gate) is odd_logits=True with t_o = 0."""
+    from saddleflow.models.uma_o3.nn.activation import ParityGateActivation
+
+    x, t_e, t_p, t_o = _gate_inputs(2, 2, 6, 4, True)
+    with_odd = ParityGateActivation(2, 2, 6, 4, m_prime=True, scalar_act="pair")
+    without = ParityGateActivation(2, 2, 6, 4, m_prime=True, scalar_act="pair", odd_logits=False)
+    z_even = torch.cat((t_e, t_p), -1).reshape(x.shape[0], -1)
+    assert rel(without(z_even, x), with_odd(_gate_logits(t_e, t_p, 0 * t_o), x)) < 1e-14
+
+
+# ---------------------------------------------------------------- the paired norm (pseudo_norm="pair")
+def _random_norm(c, cp, pseudo_norm, seed=0):
+    from saddleflow.models.uma_o3.nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2 as Norm
+
+    torch.manual_seed(seed)
+    norm = Norm(2, c, pseudo_channels=cp, pseudo_norm=pseudo_norm).double()
+    with torch.no_grad():
+        for p in norm.parameters():
+            p.normal_(1.0, 0.3)
+    return norm
+
+
+def test_paired_norm_is_the_stock_norm_on_both_mirror_images():
+    """C_p = C, affine_weight_p = affine_weight: (N(e+o) + N(e-o))/2 and the half-difference, N the stock V2 norm with
+    the same weights."""
+    from saddleflow.models.uma_o3.nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2 as Norm
+
+    c = 6
+    pair = _random_norm(c, c, "pair")
+    with torch.no_grad():
+        pair.affine_weight_p.copy_(pair.affine_weight)
+    stock = Norm(2, c).double()
+    stock.load_state_dict({k: v for k, v in pair.state_dict().items() if k != "affine_weight_p"})
+    g = torch.Generator().manual_seed(1)
+    e, o = torch.randn(5, 9, c, generator=g, dtype=torch.float64), torch.randn(5, 9, c, generator=g, dtype=torch.float64)
+    out = pair(torch.cat((e, o), -1))
+    nu, nw = stock(e + o), stock(e - o)
+    assert rel(out[..., :c], 0.5 * (nu + nw)) < 1e-13 and rel(out[..., c:], 0.5 * (nu - nw)) < 1e-13
+
+
+def test_paired_norm_is_the_stock_norm_without_pseudo_features():
+    """o = 0 (any C_p <= C): the paired norm is the stock norm on the ordinary channels, with no compensation; the
+    joint norm is not (its statistic runs over C + C_p channels)."""
+    from saddleflow.models.uma_o3.nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2 as Norm
+
+    c, cp = 6, 4
+    stock = Norm(2, c).double()
+    e = torch.randn(5, 9, c, dtype=torch.float64)
+    x = torch.cat((e, torch.zeros(5, 9, cp, dtype=torch.float64)), -1)
+    for kind, close in (("pair", True), ("joint", False)):
+        norm = _random_norm(c, cp, kind)
+        stock.load_state_dict({k: v for k, v in norm.state_dict().items() if k != "affine_weight_p"})
+        out = norm(x)
+        assert out[..., c:].abs().max() == 0
+        assert (rel(out[..., :c], stock(e)) < 1e-13) == close, kind
+
+
+@pytest.mark.parametrize("cp", [6, 4])
+def test_paired_norm_is_mirror_equivariant(cp):
+    norm = _random_norm(6, cp, "pair")
+    x = torch.randn(5, 9, 6 + cp, dtype=torch.float64)
+    sign = torch.cat((torch.ones(6), -torch.ones(cp))).double()
+    assert rel(norm(x * sign), norm(x) * sign) < 1e-13
+
+
+def test_paired_norm_checks_its_settings():
+    from saddleflow.models.uma_o3.nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2 as Norm
+
+    for kwargs in (dict(pseudo_channels=8), dict(pseudo_channels=0), dict(pseudo_channels=4, normalization="norm")):
+        with pytest.raises(ValueError):
+            Norm(2, 6, std_balance_degrees=False, pseudo_norm="pair", **kwargs)
+
+
+def test_film_pseudo_l0_none_leaves_pseudo_l0_alone():
+    from saddleflow.models.time_film import TimeFiLM
+
+    film = TimeFiLM(4, pseudo_channels=3, pseudo_l0="none")
+    _randomise_zero_params(film)
+    x = torch.randn(5, 9, 7)
+    out = film(x, torch.full((1,), 0.3))
+    assert torch.equal(out[:, 0, 4:], x[:, 0, 4:])
+    assert (out[:, 1:, 4:] - x[:, 1:, 4:]).abs().max() > 0 and (out[:, 0, :4] - x[:, 0, :4]).abs().max() > 0
+    scaled = TimeFiLM(4, pseudo_channels=3)
+    scaled.load_state_dict(film.state_dict())
+    assert torch.equal(scaled(x, torch.full((1,), 0.3))[:, 1:], out[:, 1:])
+
+
+# ---------------------------------------------------------------- the backbone and head with the parity switches
+SWITCHES = [  # (pseudo_gate, pseudo_scalar_act, pseudo_norm, film_l0, head_pseudo)
+    ("parity", "odd", "joint", "scale", False),
+    ("parity", "pair", "pair", "none", True),
+    ("parity", "pair", "joint", "scale", True),
+    ("parity", "odd", "pair", "none", False),
+    ("ordinary", "pair", "joint", "none", False),
+    ("ordinary", "odd", "pair", "scale", True),
+]
+
+
+def _switch_kwargs(gate, act, norm, film_l0, head_pseudo):
+    return dict(pseudo_gate=gate, pseudo_scalar_act=act, pseudo_norm=norm, film_l0=film_l0, head_pseudo=head_pseudo)
+
+
+@pytest.fixture(scope="module", params=[(sw, ac) for sw in SWITCHES for ac in (True, False)],
+                ids=[f"{'-'.join(map(str, sw))}-{'ckpt' if ac else 'no-ckpt'}" for sw in SWITCHES for ac in (True, False)])
+def switch_model(request):
+    sw, ac = request.param
+    return Model(PSEUDO, activation_checkpointing=ac, **_switch_kwargs(*sw))
+
+
+def test_switches_are_equivariant(switch_model):
+    """Rotation, inversion and mirror with each combination of switches, the odd gate logits at random values.
+
+    Embedding errors are relative to the whole [ordinary | pseudo] embedding: the paired forms compute odd quantities
+    as half-differences of O(1) numbers (e.g. (sigmoid(a + b) - sigmoid(a - b)) / 2), so their float32 error is of
+    the order of the ordinary features' rounding, which is large relative to pseudo features that are themselves
+    small (here 1e-5 at l = 0) but not relative to the features."""
+    m = switch_model
+    gate_weights = [p for n, p in m.named_parameters() if any(f".{k}." in n for k in PARITY_GATE_LAYERS)]
+    if m.raw.pseudo_gate == "parity" or m.head.head_pseudo:
+        assert gate_weights and all(p.abs().min() > 0 for p in gate_weights)   # or the tests below pass trivially
+    at = _cell()
+    both = lambda emb: torch.cat((emb["node_embedding"], emb["node_embedding_pseudo"]), -1)  # noqa: E731
+    with torch.no_grad():
+        emb, v = m(at)
+        emb_r, v_r = m(_transform(at, ROT))
+        emb_i, v_i = m(_transform(at, INVERSION))
+        _, v_m = m(_transform(at, MIRROR))
+    assert emb["node_embedding_pseudo"].norm() > 1e-3 * emb["node_embedding"].norm()   # so that inversion checks it
+    sign = _parity_sign(m.raw.lmax)
+    x, x_i = both(emb), both(emb_i)
+    want_i = torch.cat((sign * emb["node_embedding"], -sign * emb["node_embedding_pseudo"]), -1)
+    assert (x_i - want_i).norm() < 1e-4 * x.norm()
+    assert (both(emb_r)[:, 0] - x[:, 0]).norm() < 1e-4 * x[:, 0].norm()       # l = 0 of both kinds is invariant
+    assert rel(v_r, v @ torch.as_tensor(ROT, dtype=torch.float32).T) < 1e-4
+    assert rel(v_i, -v) < 1e-4
+    assert rel(v_m, v @ torch.as_tensor(MIRROR, dtype=torch.float32).T) < 1e-4
+
+
+def test_parity_layers_structure():
+    """fc_m0_p_gate is a mixture of experts exactly when fc_m0_p is, scalar_mlp_p a plain Linear; neither has a bias;
+    the odd gate logits start at zero; "parity" layers exist only where asked for."""
+    from saddleflow.models.uma_o3.nn.activation import GateActivation, ParityGateActivation
+
+    torch.manual_seed(0)
+    raw = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=PSEUDO, pseudo_gate="parity")
+    for block in raw.blocks:
+        conv1 = block.edge_wise.so2_conv_1
+        assert isinstance(conv1.fc_m0_p_gate, MOLE) and conv1.fc_m0_p_gate.bias is None
+        assert conv1.fc_m0_p_gate.weights.shape[1:] == (raw.lmax * raw.hidden_channels, conv1.fc_m0_p.in_features)
+        assert conv1.fc_m0_p_gate.weights.abs().max() == 0
+        assert not hasattr(block.edge_wise.so2_conv_2, "fc_m0_p_gate")
+        ff = block.atom_wise
+        assert type(ff.scalar_mlp_p) is torch.nn.Linear and ff.scalar_mlp_p.bias is None
+        assert ff.scalar_mlp_p.weight.abs().max() == 0
+        assert isinstance(block.edge_wise.act, ParityGateActivation) and isinstance(ff.act, ParityGateActivation)
+    plain = eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=PSEUDO)
+    assert not [n for n, _ in plain.named_parameters() if "fc_m0_p_gate" in n or "scalar_mlp_p" in n]
+    assert type(plain.blocks[0].edge_wise.act) is GateActivation and type(plain.blocks[0].atom_wise.act) is GateActivation
+
+
+def test_parity_options_are_checked():
+    for kwargs in (dict(pseudo_gate="parity"), dict(pseudo_scalar_act="pair"), dict(pseudo_norm="pair")):
+        with pytest.raises(ValueError, match="pseudo channels"):
+            eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, **kwargs)
+    with pytest.raises(ValueError, match="expected one of"):
+        eSCNMDMoeBackbone(**BACKBONE, activation_checkpointing=False, pseudo_channels=8, pseudo_gate="odd")
+    with pytest.raises(ValueError, match="moe_single"):
+        eSCNMDMoeBackbone(**{**BACKBONE, "moe_single": True}, activation_checkpointing=False, pseudo_channels=8,
+                          pseudo_gate="parity")
+
+
+@torch.no_grad()
+def test_parity_gate_at_zero_is_the_ordinary_model():
+    """pseudo_gate="parity" (odd act, joint norm, FiLM "scale") with its new weights at zero computes what the
+    pseudo_gate="ordinary" model with the same other weights does; only the new keys are missing from the old state."""
+    from saddleflow.models.uma_o3.escn_md_block import zero_parity_gate_
+
+    ref = Model(PSEUDO)
+    m = Model(PSEUDO, seed=1, pseudo_gate="parity")
+    missing, unexpected = m.load_state_dict(ref.state_dict(), strict=False)
+    assert not unexpected and missing and all(".fc_m0_p_gate." in k or ".scalar_mlp_p." in k for k in missing)
+    zero_parity_gate_(m)
+    at = _cell()
+    emb_ref, v_ref = ref(at)
+    emb, v = m(at)
+    assert rel(v, v_ref) < 1e-5 and rel(emb["node_embedding_pseudo"], emb_ref["node_embedding_pseudo"]) < 1e-5
+
+
+def test_parity_head_needs_pseudo_input():
+    head = VelocityHead(sphere_channels=8, input_lmax=2, depth=3, head_pseudo=True, pseudo_channels=4)
+    x = torch.randn(3, 9, 8)
+    with pytest.raises(ValueError, match="x_pseudo"):
+        head(x, torch.full((1,), 0.3))
+    assert head(x, torch.full((1,), 0.3), x_pseudo=torch.randn(3, 9, 4)).shape == (3, 3)
+    for kwargs in (dict(pseudo_channels=0), dict(pseudo_channels=4, delta_endpoint_channels=8),
+                   dict(pseudo_channels=4, energy_conditioning=True)):
+        with pytest.raises(ValueError, match="head_pseudo"):
+            VelocityHead(sphere_channels=8, input_lmax=2, depth=3, head_pseudo=True, **kwargs)
+
+
+def test_parity_gate_weights_train():
+    """With pseudo channels present, every odd-logit weight gets a gradient except block 0's conv1 fc_m0_p_gate, which
+    reads block 0's pseudo input: always zero (no embedding writes pseudo channels). The head's gate_proj_odd trains."""
+    m = Model(PSEUDO, pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair", film_l0="none",
+              head_pseudo=True).train()
+    m.raw.eval()
+    emb, v = m(_cell())
+    g = torch.Generator().manual_seed(1)
+    (v * torch.randn(v.shape, generator=g)).sum().backward()
+    grads = {n: p.grad for n, p in m.named_parameters() if any(f".{k}." in n for k in PARITY_GATE_LAYERS)}
+    dead = {n for n, gr in grads.items() if gr is None or gr.abs().sum() == 0}
+    assert len(grads) == 2 * len(m.raw.blocks) + 2
+    assert dead == {"backbone.backbone.blocks.0.edge_wise.so2_conv_1.fc_m0_p_gate.weights"}
+
+
+@pytest.mark.parametrize("k", [None, 0, 3])
+def test_parity_gate_experts(k):
+    """fc_m0_p_gate follows fc_m0_p: the backbone's experts (None), one shared weight (0) or k experts of their own;
+    merge_MOLE_model folds it."""
+    m = Model(PSEUDO, pseudo_num_experts=k, pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair")
+    for block in m.raw.blocks:
+        conv = block.edge_wise.so2_conv_1
+        assert type(conv.fc_m0_p_gate) is type(conv.fc_m0_p) and conv.fc_m0_p_gate.bias is None
+        if k:
+            assert conv.fc_m0_p_gate.weights.shape[0] == k
+            assert conv.fc_m0_p_gate.global_mole_tensors is m.raw.global_mole_tensors_pseudo
+        elif k is None:
+            assert conv.fc_m0_p_gate.global_mole_tensors is m.raw.global_mole_tensors
+    at = _cell()
+    with torch.no_grad():
+        ref = m.raw(_batch(at))
+        merged = m.raw.merge_MOLE_model(_batch(at)).eval()
+        out = merged(_batch(at))
+    assert not [mod for mod in merged.modules() if isinstance(mod, (MOLE, ParityMOLE))]
+    for key in ("node_embedding", "node_embedding_pseudo"):
+        assert rel(out[key], ref[key]) < 1e-5

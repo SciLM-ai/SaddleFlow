@@ -831,7 +831,7 @@ class FlowMatchingLoss(nn.Module):
                     _h = _feat["node_embedding"]
                     if self.global_attn is not None:
                         _h = self.global_attn(_h, _b.batch)
-                    _v = self.velocity_head(_h, _t0, _b.batch)
+                    _v = self.velocity_head(_h, _t0, _b.batch, x_pseudo=_feat.get("node_embedding_pseudo"))
                     _fixed_sc = torch.cat([s_["fixed"] for s_ in
                                            [batch[j] for j in _sc_idx]], dim=0).to(device)
                     _v = apply_output_projections(_v, _fixed_sc, _b.batch, len(_sc_data)).cpu()
@@ -1209,6 +1209,7 @@ class FlowMatchingLoss(nn.Module):
             endpoint_features=endpoint_features_all,
             dimer_force=(dimer_force_all if self._compute_dimer_force_feature else None),
             energy_scalars=energy_scalars_all,
+            x_pseudo=feat.get("node_embedding_pseudo"),
             **head_physics,
         )
 

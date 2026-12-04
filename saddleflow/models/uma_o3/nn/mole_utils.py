@@ -46,12 +46,14 @@ class MOLEInterface:
 
 
 def _replace_pseudo_so2_layers(child, replacement_factory, target_device):
-    """Parity: replace `fc_m0_p`, the pseudo counterpart of `fc_m0`, so it is a mixture of experts exactly when
-    `fc_m0` is. The m > 0 layers hold ordinary and pseudo weights in one `fc` (SO2_m_Conv), which UMA's
-    converters already replace."""
+    """Parity: replace `fc_m0_p`, the pseudo counterpart of `fc_m0`, and `fc_m0_p_gate` (the odd gate logits, with
+    pseudo_gate="parity"), so they are mixtures of experts exactly when `fc_m0` is. The m > 0 layers hold ordinary
+    and pseudo weights in one `fc` (SO2_m_Conv), which UMA's converters already replace."""
     if getattr(child, "pseudo_channels", 0) == 0:
         return
     child.fc_m0_p = replacement_factory(child.fc_m0_p).to(target_device)
+    if getattr(child, "fc_m0_p_gate", None) is not None:
+        child.fc_m0_p_gate = replacement_factory(child.fc_m0_p_gate).to(target_device)
 
 
 def recursive_replace_so2m0_linear(model, replacement_factory):

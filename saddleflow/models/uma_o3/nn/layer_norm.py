@@ -31,14 +31,17 @@ def get_normalization_layer(
     affine: bool = True,
     normalization: str = "component",
     pseudo_channels: int = 0,
+    pseudo_norm: str = "joint",
 ):
     assert norm_type in ["layer_norm", "layer_norm_sh", "rms_norm_sh"]
     if pseudo_channels > 0:
         if norm_type != "rms_norm_sh":
             raise ValueError(f"pseudo channels are implemented for rms_norm_sh only, not {norm_type}")
         return EquivariantRMSNormArraySphericalHarmonicsV2(
-            lmax, num_channels, eps, affine, normalization, pseudo_channels=pseudo_channels
+            lmax, num_channels, eps, affine, normalization, pseudo_channels=pseudo_channels, pseudo_norm=pseudo_norm
         )
+    if pseudo_norm != "joint":
+        raise ValueError(f"pseudo_norm={pseudo_norm!r} needs pseudo channels")
     if norm_type == "layer_norm":
         norm_class = EquivariantLayerNormArray
     elif norm_type == "layer_norm_sh":
@@ -331,12 +334,26 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         centering: bool = True,
         std_balance_degrees: bool = True,
         pseudo_channels: int = 0,
+        pseudo_norm: str = "joint",
     ):
         """Parity: with pseudo_channels > 0 the input is [ordinary (num_channels) | pseudo (pseudo_channels)]
-        along channels. The l = 0 centering subtracts each kind's own mean; the RMS statistic is one value
-        per atom over all channels of both kinds; `affine_weight_p` scales the pseudo channels per l; the
-        l = 0 bias is added to ordinary channels only."""
+        along channels. The l = 0 centering subtracts each kind's own mean; `affine_weight_p` scales the pseudo
+        channels per l; the l = 0 bias is added to ordinary channels only. The RMS statistic:
+
+        pseudo_norm="joint": one value per atom over all channels of both kinds.
+        pseudo_norm="pair": the stock statistic (over C channels) of u = e + o and of w = e - o, pseudo channel k
+            paired with ordinary channel k (needs pseudo_channels <= num_channels and component normalisation).
+            With r± = 1 / rms(e ± o), r_even = (r+ + r-)/2 (invariant) and r_odd = (r+ - r-)/2 (a pseudoscalar):
+                e' = r_even e + r_odd o,   o' = r_even o + r_odd e.
+            With pseudo_channels = num_channels and affine_weight_p = affine_weight this is (N(u) ± N(w)) / 2, N the
+            stock norm; with o = 0 it is the stock norm of e, whatever pseudo_channels is."""
         super().__init__()
+        if pseudo_norm not in ("joint", "pair"):
+            raise ValueError(f"pseudo_norm {pseudo_norm!r}, expected 'joint' or 'pair'")
+        if pseudo_norm == "pair" and not (0 < pseudo_channels <= num_channels and normalization == "component"):
+            raise ValueError(f"pseudo_norm='pair' needs 0 < pseudo_channels ({pseudo_channels}) <= num_channels "
+                             f"({num_channels}) and normalization='component' ({normalization!r})")
+        self.pseudo_norm = pseudo_norm
 
         self.lmax = lmax
         self.num_channels = num_channels
@@ -418,6 +435,9 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
                 (feature_l0, feature.narrow(1, 1, feature.shape[1] - 1)), dim=1
             )
 
+        if self.pseudo_norm == "pair":
+            return self._forward_pair(feature)
+
         # for L >= 0
         if self.normalization == "norm":
             assert not self.std_balance_degrees
@@ -453,6 +473,40 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
                 :, 0:1, : self.num_channels
             ] + self.affine_bias.view(1, 1, self.num_channels)
 
+        return out
+
+    def _expanded_affine_weight(self) -> torch.Tensor:
+        """[affine_weight | affine_weight_p] per coefficient: (1, (lmax + 1)**2, C + Cp)."""
+        weight = torch.cat((self.affine_weight, self.affine_weight_p), dim=1).unsqueeze(0)
+        return torch.index_select(weight, dim=1, index=self.expand_index)
+
+    def _forward_pair(self, feature: torch.Tensor) -> torch.Tensor:
+        """pseudo_norm="pair" on the centred feature (class docstring)."""
+        c, cp = self.num_channels, self.pseudo_channels
+        e, o = feature.split((c, cp), dim=2)
+        e_p = e.narrow(2, 0, cp)
+
+        def stat(f2):                  # the stock statistic's mean over coefficients, summed over channels: (N, 1, 1)
+            if self.std_balance_degrees:
+                f2 = torch.einsum("nic, ia -> nac", f2, self.balance_degree_weight)
+            else:
+                f2 = f2.mean(dim=1, keepdim=True)
+            return f2.sum(dim=2, keepdim=True)
+
+        # mean over the C channels of (e ± o)**2 = e**2 + o**2 ± 2 e o (o is zero past channel Cp)
+        s_sq = (stat(e.pow(2)) + stat(o.pow(2))) / c
+        s_cross = 2.0 * stat(e_p * o) / c
+        r_u = (s_sq + s_cross + self.eps).pow(-0.5)
+        r_w = (s_sq - s_cross + self.eps).pow(-0.5)
+        r_even, r_odd = 0.5 * (r_u + r_w), 0.5 * (r_u - r_w)
+        out_e = e * r_even
+        out_e = torch.cat((out_e.narrow(2, 0, cp) + o * r_odd, out_e.narrow(2, cp, c - cp)), dim=2)
+        out = torch.cat((out_e, o * r_even + e_p * r_odd), dim=2)
+
+        if self.affine:
+            out = out * self._expanded_affine_weight()
+            if self.centering:
+                out[:, 0:1, :c] = out[:, 0:1, :c] + self.affine_bias.view(1, 1, c)
         return out
 
 
