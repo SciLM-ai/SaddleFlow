@@ -210,6 +210,10 @@ class ParityGateActivation(torch.nn.Module):
         passes linearly and its nonlinearity comes from its ordinary partner, as in the stock model).
     odd_logits: False when no odd logits are given (gating_scalars is the even part only, t_o = 0): the paired l = 0
         activation without the pseudoscalar gate (pseudo_gate="ordinary", pseudo_scalar_act="pair").
+
+    The odd parts are half-differences of O(1) numbers, so the gates and the l = 0 activation are computed in at
+    least float32 (under bf16 autocast the logits arrive in bf16, whose spacing near 0.5 is 4e-3) and cast back to
+    the features' dtype. Mirror equivariance is exact either way: rounding is the same for s+ and s-.
     """
 
     def __init__(self, lmax: int, mmax: int, num_channels: int, pseudo_channels: int, m_prime: bool = False,
@@ -233,6 +237,8 @@ class ParityGateActivation(torch.nn.Module):
 
     def forward(self, gating_scalars: torch.Tensor, input_tensors: torch.Tensor) -> torch.Tensor:
         n, h, hp, L = input_tensors.shape[0], self.num_channels, self.pseudo_channels, self.lmax
+        dtype = input_tensors.dtype
+        gating_scalars = gating_scalars.to(torch.promote_types(gating_scalars.dtype, torch.float32))
         if self.odd_logits:
             z_even, z_odd = gating_scalars.split((L * (h + hp), L * h), dim=-1)
             z_even = z_even.reshape(n, L, h + hp)       # reshape, not view: the split slices are not contiguous
@@ -254,23 +260,25 @@ class ParityGateActivation(torch.nn.Module):
         # l >= 1: paired ordinary channels take g_odd * (their pseudo partner); unpaired ones only g_even
         if self.odd_logits:
             s_plus, s_minus, p_plus, p_minus = gates.split((h, h, hp, hp), dim=-1)
-            g_even, g_odd = 0.5 * (s_plus + s_minus), 0.5 * (s_plus - s_minus)
-            g_p, g_odd_p = 0.5 * (p_plus + p_minus), g_odd[..., :hp]
+            g_even, g_odd = (0.5 * (s_plus + s_minus)).to(dtype), (0.5 * (s_plus - s_minus)).to(dtype)
+            g_p, g_odd_p = (0.5 * (p_plus + p_minus)).to(dtype), g_odd[..., :hp]
             e_v = g_even[..., :hp] * ev[..., :hp] + g_odd_p * ov
             if hp < h:
                 e_v = torch.cat((e_v, g_even[..., hp:] * ev[..., hp:]), dim=-1)
             o_v = g_p * ov + g_odd_p * ev[..., :hp]
             v = torch.cat((e_v, o_v), dim=-1)
         else:
-            v = gates * xv
+            v = gates.to(dtype) * xv
 
         # l = 0
         if self.scalar_act == "pair":
-            fu, fw = F.silu(e0[..., :hp] + o0), F.silu(e0[..., :hp] - o0)
-            e_0 = 0.5 * (fu + fw)
+            wide = torch.promote_types(dtype, torch.float32)
+            e0p, o0w = e0[..., :hp].to(wide), o0.to(wide)
+            fu, fw = F.silu(e0p + o0w), F.silu(e0p - o0w)
+            e_0 = (0.5 * (fu + fw)).to(dtype)
             if hp < h:
                 e_0 = torch.cat((e_0, F.silu(e0[..., hp:])), dim=-1)
-            o_0 = 0.5 * (fu - fw)
+            o_0 = (0.5 * (fu - fw)).to(dtype)
         else:
             e_0 = F.silu(e0)
             o_0 = o0 * torch.sigmoid(o0.abs())

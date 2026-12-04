@@ -281,10 +281,15 @@ def test_gradients_reach_pseudo_params():
     assert m.backbone.films[1].mlp[-1].weight.grad[32:].abs().sum() > 0
 
 
+ALL_SWITCHES = dict(pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair", film_l0="none",
+                    head_pseudo=True)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the parity copies are compiled only on CUDA")
-def test_fused_parity_copies_match_eager(monkeypatch):
+@pytest.mark.parametrize("switches", [{}, ALL_SWITCHES], ids=["default", "all-switches"])
+def test_fused_parity_copies_match_eager(monkeypatch, switches):
     """The compiled copies around the parity matmuls (fused_on_cuda) give the eager outputs and gradients."""
-    m = Model(PSEUDO).cuda().train()
+    m = Model(PSEUDO, **switches).cuda().train()
     m.raw.eval()
     batch = _batch(_cell()).to("cuda")
     tt = torch.full((1,), 0.3, device="cuda")
@@ -292,7 +297,7 @@ def test_fused_parity_copies_match_eager(monkeypatch):
     def run():
         m.zero_grad(set_to_none=True)
         emb = m.backbone(batch, tt, batch.batch)
-        v = m.head(emb["node_embedding"], tt, batch.batch)
+        v = m.head(emb["node_embedding"], tt, batch.batch, x_pseudo=emb["node_embedding_pseudo"])
         p = emb["node_embedding_pseudo"]
         (v.square().sum() + p.square().sum()).backward()
         return v.detach(), p.detach(), {n: q.grad.clone() for n, q in m.named_parameters() if q.grad is not None}
@@ -780,3 +785,17 @@ def test_parity_gate_experts(k):
     assert not [mod for mod in merged.modules() if isinstance(mod, (MOLE, ParityMOLE))]
     for key in ("node_embedding", "node_embedding_pseudo"):
         assert rel(out[key], ref[key]) < 1e-5
+
+
+def test_parity_gate_odd_part_is_accurate_in_bf16():
+    """Under bf16 the gate's odd part, a half-difference of sigmoids near 0.5 (bf16 spacing 4e-3), is computed in
+    float32: with small odd logits and o = 0 the pseudo output g_odd * e keeps bf16's relative precision."""
+    from saddleflow.models.uma_o3.nn.activation import ParityGateActivation
+
+    gate = ParityGateActivation(2, 2, 6, 6, m_prime=True, scalar_act="pair")
+    x, t_e, t_p, t_o = _gate_inputs(2, 2, 6, 6, True)
+    x[..., 6:] = 0
+    z = _gate_logits(t_e, t_p, 0.02 * t_o)
+    ref = gate(z, x)[:, 1:, 6:]                                            # float64
+    out = gate(z.bfloat16(), x.bfloat16())[:, 1:, 6:].double()
+    assert ref.abs().max() > 0 and rel(out, ref) < 2e-2

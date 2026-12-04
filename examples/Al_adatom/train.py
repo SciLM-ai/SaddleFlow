@@ -26,6 +26,17 @@ the per-atom channels, which start at zero (saddleflow.models.uma_o3.from_stock)
 pseudo weights experts of their own (0: one shared weight; K: K experts with their own router), independent of FM2's
 32 (saddleflow.models.uma_o3.nn.pseudo_experts); the default keeps them in FM2's experts.
 
+The uma_o3 nonlinearity switches (all off by default, each with --pseudo-channels): --pseudo-gate parity (gates whose
+logits include pseudoscalars, so pseudo x pseudo reaches the ordinary channels), --pseudo-scalar-act pair (the l = 0
+SiLU run on each ordinary/pseudo pair), --pseudo-norm pair (each norm's statistic on e +- o), --pseudo-film-l0 none
+(the time-FiLM leaves pseudo l = 0 alone) and --head-pseudo (the velocity head reads the pseudo channels too). With all
+of them, pseudo widths equal to FM2's (128) and shared experts, --pseudo-start symmetrised starts at exactly the
+mirror-averaged FM2, (v(x) - v(-x)) / 2 (saddleflow.models.uma_o3.from_stock):
+
+    python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_symmetrised \
+        --pseudo-channels 128 --pseudo-start symmetrised --pseudo-gate parity --pseudo-scalar-act pair \
+        --pseudo-norm pair --pseudo-film-l0 none --head-pseudo
+
 Soft-mode condition (saddleflow.flow.soft_modes; off unless --soft-modes is given): the backbone also takes a per-atom
 field through a zero-initialised HintFiLM before every time-FiLM block. A record starting at a minimum in --soft-modes
 (soft_modes.py writes the reactant's) gets its start -> saddle displacement projected onto the --soft-condition-k
@@ -78,9 +89,22 @@ def parse_args():
                    help="pseudo (mirror-odd) channels of the uma_o3 backbone (saddleflow.models.uma_o3); 0: FM2's own")
     p.add_argument("--pseudo-hidden-channels", type=int, default=None,
                    help="pseudo hidden channels (edge messages, feed-forward); default: --pseudo-channels")
-    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation"), default="zero",
+    p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation", "symmetrised"), default="zero",
                    help="where FM2's W2 goes: dropped (zero) or into the hidden pseudo channels, so that the start is "
-                        "FM2 with conv-layer separation (needs --pseudo-hidden-channels equal to FM2's 128)")
+                        "FM2 with conv-layer separation (needs --pseudo-hidden-channels equal to FM2's 128); "
+                        "symmetrised: the start is the mirror-averaged FM2 (needs --pseudo-channels 128 and every "
+                        "switch below on)")
+    p.add_argument("--pseudo-gate", choices=("ordinary", "parity"), default="ordinary",
+                   help="parity: gate logits also from pseudoscalars (odd logits, zero at the start)")
+    p.add_argument("--pseudo-scalar-act", choices=("odd", "pair"), default="odd",
+                   help="l = 0 activation of the pseudo channels: odd x sigmoid(|x|), or SiLU on each ordinary/pseudo pair")
+    p.add_argument("--pseudo-norm", choices=("joint", "pair"), default="joint",
+                   help="norm statistic: one RMS over both kinds (joint), or the stock RMS of e + o and e - o (pair; "
+                        "no compensation needed)")
+    p.add_argument("--pseudo-film-l0", choices=("scale", "none"), default="scale",
+                   help="time-FiLM on pseudo l = 0: scaled like l >= 1 (scale) or left alone (none, the stock form)")
+    p.add_argument("--head-pseudo", action="store_true",
+                   help="the velocity head also reads the pseudo channels (parity head)")
     p.add_argument("--pseudo-num-experts", type=int, default=None,
                    help="experts of the weights that touch a pseudo channel: 0 one shared weight, K > 0 K experts with "
                         "their own router; default: the same experts as the ordinary weights (FM2's 32)")
@@ -136,6 +160,12 @@ def main():
         raise SystemExit("--pseudo-channels and --conv-layer-separation are two ways to the same symmetry; use one")
     if args.pseudo_num_experts is not None and not pseudo:
         raise SystemExit("--pseudo-num-experts needs --pseudo-channels")
+    switches = {"pseudo_gate": args.pseudo_gate, "pseudo_scalar_act": args.pseudo_scalar_act,
+                "pseudo_norm": args.pseudo_norm}
+    if not pseudo and (args.pseudo_gate, args.pseudo_scalar_act, args.pseudo_norm, args.pseudo_film_l0,
+                       args.head_pseudo) != ("ordinary", "odd", "joint", "scale", False):
+        raise SystemExit("--pseudo-gate, --pseudo-scalar-act, --pseudo-norm, --pseudo-film-l0 and --head-pseudo need "
+                         "--pseudo-channels")
     if pseudo:
         from saddleflow.models.uma_o3.escn_moe import eSCNMDMoeBackbone as O3Backbone
 
@@ -143,6 +173,7 @@ def main():
                                    "pseudo_hidden_channels": args.pseudo_hidden_channels or args.pseudo_channels}
         if args.pseudo_num_experts is not None:
             release_cfg["backbone"]["pseudo_num_experts"] = args.pseudo_num_experts
+        release_cfg["backbone"].update(switches)
         # FM2's backbone settings as training saw them; the weights are loaded below (load_stock_state)
         raw = O3Backbone(**{**release_cfg["backbone"], **_INFERENCE_OVERRIDES}).to(args.device)
         for prm in raw.parameters():
@@ -157,11 +188,14 @@ def main():
         from saddleflow.models.uma_o3.from_stock import unfreeze_pseudo_router
         unfreeze_pseudo_router(raw)
     backbone = TimeFiLMBackbone(raw, inject_block_indices=release_cfg["film_blocks"], inject_flag=True,
-                                inject_hint=soft, conv_layer_separation=args.conv_layer_separation).to(args.device)
+                                inject_hint=soft, conv_layer_separation=args.conv_layer_separation,
+                                pseudo_film_l0=args.pseudo_film_l0).to(args.device)
     print(f"[train] mode={check_mode(backbone, args.conv_layer_separation)}")
     attn = GlobalAttn(sphere_channels=raw.sphere_channels, lmax=raw.lmax, num_heads=8, num_layers=0).to(args.device)
     head = VelocityHead(sphere_channels=raw.sphere_channels, input_lmax=raw.lmax,
-                        depth=release_cfg["head_depth"]).to(args.device)
+                        depth=release_cfg["head_depth"], head_pseudo=args.head_pseudo,
+                        pseudo_channels=args.pseudo_channels if args.head_pseudo else 0,
+                        pseudo_scalar_act=args.pseudo_scalar_act).to(args.device)
     head_params = list(attn.parameters()) + list(head.parameters())
     for m in list(backbone.films) + list(backbone.flag_films):
         head_params += list(m.parameters())
@@ -206,6 +240,7 @@ def main():
                                  "pseudo_start": args.pseudo_start if pseudo else None,
                                  "pseudo_num_experts": args.pseudo_num_experts,
                                  "pseudo_norm_compensation": args.pseudo_norm_compensation,
+                                 **switches, "pseudo_film_l0": args.pseudo_film_l0, "head_pseudo": args.head_pseudo,
                                  "soft_modes": args.soft_modes, "soft_condition_k": args.soft_condition_k,
                                  "soft_condition_tilt": args.soft_condition_tilt,
                                  "soft_condition_radius": args.soft_condition_radius,
@@ -224,6 +259,8 @@ def main():
     release_cfg["conv_layer_separation"] = bool(args.conv_layer_separation)
     if pseudo:
         release_cfg["pseudo_start"] = args.pseudo_start     # how training started; loading does not need it
+        release_cfg["pseudo_film_l0"] = args.pseudo_film_l0  # from_pretrained reads these two (and the backbone's
+        release_cfg["head_pseudo"] = args.head_pseudo        # switches, in release_cfg["backbone"] above)
     if soft:     # from_pretrained builds the condition input from this key; sample.py reads k
         release_cfg["soft_condition"] = {"k": args.soft_condition_k, "radius": args.soft_condition_radius,
                                          "tilt": args.soft_condition_tilt,
@@ -233,6 +270,9 @@ def main():
                                    f"{f', uma_o3 pseudo channels {args.pseudo_channels}' if pseudo else ''}"
                                    f"{f', pseudo hidden {args.pseudo_hidden_channels}' if args.pseudo_hidden_channels and pseudo else ''}"
                                    f"{f', started from {args.pseudo_start}' if pseudo else ''}"
+                                   f"{''.join(f', {k} {v}' for k, v in switches.items() if pseudo and v not in ('ordinary', 'odd', 'joint'))}"
+                                   f"{', pseudo FiLM l0 none' if pseudo and args.pseudo_film_l0 == 'none' else ''}"
+                                   f"{', parity head' if args.head_pseudo else ''}"
                                    f"{f', soft-mode condition k {args.soft_condition_k}' if soft else ''}"
                                    f"{f' local r {args.soft_condition_radius} A' if soft and args.soft_condition_radius else ''})")
     (rel / "config.json").write_text(json.dumps(release_cfg, indent=2) + "\n")
