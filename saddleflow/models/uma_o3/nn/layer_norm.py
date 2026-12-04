@@ -346,7 +346,9 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
             With r± = 1 / rms(e ± o), r_even = (r+ + r-)/2 (invariant) and r_odd = (r+ - r-)/2 (a pseudoscalar):
                 e' = r_even e + r_odd o,   o' = r_even o + r_odd e.
             With pseudo_channels = num_channels and affine_weight_p = affine_weight this is (N(u) ± N(w)) / 2, N the
-            stock norm; with o = 0 it is the stock norm of e, whatever pseudo_channels is."""
+            stock norm; with o = 0 it is the stock norm of e, whatever pseudo_channels is. With pseudo_channels <
+            num_channels, o is padded with zeros to num_channels (pseudo channel k is the odd part of channel k), the
+            norm runs at full width (centring included) and the first pseudo_channels pseudo outputs are kept."""
         super().__init__()
         if pseudo_norm not in ("joint", "pair"):
             raise ValueError(f"pseudo_norm {pseudo_norm!r}, expected 'joint' or 'pair'")
@@ -412,10 +414,15 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         """
 
         feature = node_input
+        pair_pad = self.num_channels - self.pseudo_channels if self.pseudo_norm == "pair" else 0
+        if pair_pad:
+            # Cp < C: pseudo channel k is the odd part of channel k and the missing ones are zero, so the paired norm
+            # runs on o padded to C (centring, statistics) and keeps the first Cp pseudo outputs
+            feature = torch.cat((feature, feature.new_zeros(*feature.shape[:2], pair_pad)), dim=2)
 
         if self.centering and self.pseudo_channels > 0:
             feature_l0_o, feature_l0_p = feature.narrow(1, 0, 1).split(
-                (self.num_channels, self.pseudo_channels), dim=2
+                (self.num_channels, feature.shape[2] - self.num_channels), dim=2
             )
             feature_l0 = torch.cat(
                 (
@@ -482,7 +489,8 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
 
     def _forward_pair(self, feature: torch.Tensor) -> torch.Tensor:
         """pseudo_norm="pair" on the centred feature (class docstring)."""
-        c, cp = self.num_channels, self.pseudo_channels
+        c = self.num_channels
+        cp = feature.shape[2] - c                       # C when the pseudo channels were padded (forward)
         e, o = feature.split((c, cp), dim=2)
         e_p = e.narrow(2, 0, cp)
 
@@ -502,6 +510,7 @@ class EquivariantRMSNormArraySphericalHarmonicsV2(nn.Module):
         out_e = e * r_even
         out_e = torch.cat((out_e.narrow(2, 0, cp) + o * r_odd, out_e.narrow(2, cp, c - cp)), dim=2)
         out = torch.cat((out_e, o * r_even + e_p * r_odd), dim=2)
+        out = out.narrow(2, 0, c + self.pseudo_channels)   # drop the padding
 
         if self.affine:
             out = out * self._expanded_affine_weight()

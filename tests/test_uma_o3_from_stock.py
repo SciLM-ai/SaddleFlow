@@ -504,13 +504,12 @@ def test_symmetrised_start_is_equivariant_and_trains(chiral_stock):
     assert dead == {"backbone.backbone.blocks.0.edge_wise.so2_conv_1.fc_m0_p_gate.weights"}
 
 
-@pytest.mark.parametrize("bad", [dict(cp=8), dict(pseudo_norm="joint"), dict(pseudo_scalar_act="odd"),
+@pytest.mark.parametrize("bad", [dict(hp=8), dict(pseudo_norm="joint"), dict(pseudo_scalar_act="odd"),
                                  dict(film_l0="scale"), dict(pseudo_num_experts=0), dict(head_act="odd")],
-                         ids=["width", "norm", "act", "film", "experts", "head"])
+                         ids=["hidden-width", "norm", "act", "film", "experts", "head"])
 def test_symmetrised_start_checks_its_settings(stock, bad):
     sw = {**SYM, **{k: v for k, v in bad.items() if k.startswith("pseudo_") and k != "pseudo_num_experts"}}
-    cp = bad.get("cp", 16)
-    model = Model(cp, 16, seed=1, film_l0=bad.get("film_l0", "none"), pseudo_num_experts=bad.get("pseudo_num_experts"),
+    model = Model(16, bad.get("hp", 16), seed=1, film_l0=bad.get("film_l0", "none"), pseudo_num_experts=bad.get("pseudo_num_experts"),
                   head_pseudo=True, **sw)
     if "head_act" in bad:
         for layer in model.velocity_head.layers:
@@ -518,6 +517,50 @@ def test_symmetrised_start_checks_its_settings(stock, bad):
                 layer.act.scalar_act = bad["head_act"]
     with pytest.raises(ValueError, match="symmetrised"):
         load_stock_state(model, stock.state_dict(), pseudo_start="symmetrised")
+
+
+def _project_pseudo(model, cp):
+    """Forward hooks that zero the per-atom pseudo channels cp.. ([C | C] layout) after every layer that writes them:
+    the norms, the edge-wise and feed-forward outputs, the blocks and the head's layers."""
+    from saddleflow.models.uma_o3.escn_md_block import Edgewise, SpectralAtomwise, eSCNMD_Block
+    from saddleflow.models.uma_o3.nn.layer_norm import EquivariantRMSNormArraySphericalHarmonicsV2 as Norm
+
+    c = model.backbone.backbone.sphere_channels
+
+    def zero(_m, _i, out):
+        assert out.shape[-1] == 2 * c
+        out = out.clone()
+        out[..., c + cp:] = 0
+        return out
+
+    kinds = (Norm, Edgewise, SpectralAtomwise, eSCNMD_Block)
+    mods = [m for m in model.backbone.modules() if isinstance(m, kinds) and getattr(m, "pseudo_channels", 1) > 0]
+    return [m.register_forward_hook(zero) for m in mods + list(model.velocity_head.layers)]
+
+
+def test_truncated_symmetrised_start_is_the_exact_one_projected(chiral_stock):
+    """With Cp < C the symmetrised start is the exact one (Cp = C) with the pseudo channels Cp.. zeroed after every
+    layer: each pseudo weight is the right slice of its twin. Without the projection the two differ (the control), and
+    the truncated model is still inversion-equivariant."""
+    at, cp = _cell8(), 8
+    exact = _symmetrised(chiral_stock)
+    trunc = Model(cp, 16, seed=1, film_l0="none", head_pseudo=True, **SYM)
+    report = load_stock_state(trunc, chiral_stock.state_dict(), pseudo_start="symmetrised")
+    assert report["tied"] and not report["zeroed_writers"]
+    with torch.no_grad():
+        emb, v = trunc(at)
+        _, v_free = exact(at)
+        hooks = _project_pseudo(exact, cp)
+        emb_x, v_x = exact(at)
+        for h in hooks:
+            h.remove()
+        _, v_i = trunc(_transform(at, INVERSION))
+    assert rel(emb["node_embedding"], emb_x["node_embedding"]) < 1e-5
+    assert rel(emb["node_embedding_pseudo"], emb_x["node_embedding_pseudo"][..., :cp]) < 1e-5
+    assert emb_x["node_embedding_pseudo"][..., cp:].abs().max() == 0
+    assert rel(v, v_x) < 1e-5
+    assert rel(v, v_free) > 1e-3                         # truncation changes the model, so this can fail
+    assert rel(v_i, -v) < 1e-4
 
 
 # ---------------------------------------------------------------- the zero and separation starts with the new switches

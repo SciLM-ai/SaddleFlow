@@ -22,8 +22,13 @@ pseudo_start="symmetrised". The model computes the mirror-symmetrised stock mode
     o = (u - w)/2, the stock conv (W1 + i W2) on u is (W1 - i W2) on w, so e' = W1 e + i W2 o and o' = W1 o + i W2 e:
     every pseudo weight is its ordinary twin (W1_pp = W1_oo = W1, W2_op = W2_po = W2, fc_m0_p = the m = 0 rows of
     fc_m0, the odd gate logits = the gate rows, weight_p = weight, affine_weight_p = affine_weight, scale_p = scale),
-    and the nonlinearities are the paired ones. Needs pseudo widths equal to the ordinary ones, shared experts,
+    and the nonlinearities are the paired ones. Needs pseudo_hidden_channels equal to hidden_channels, shared experts,
     pseudo_gate="parity", pseudo_scalar_act="pair", pseudo_norm="pair" and FiLM pseudo_l0="none". Nothing is zeroed.
+    Exact with pseudo_channels equal to sphere_channels. With fewer (truncated, Cp < C), pseudo channel k stays the
+    twin of ordinary channel k for k < Cp and the odd parts of channels Cp.. are dropped: every pseudo weight is the
+    slice of its twin on the kept channels, so the model is the exact one with the per-atom pseudo channels Cp..
+    set to zero after every layer (the residual stream, the norms, the edge-wise and feed-forward outputs, the head).
+    All experts are kept; FM2's odd part on Al is spread evenly over channels (the first 64 of 128 hold ~50 %).
 
 The zero and separation starts leave the per-atom pseudo channels exactly at zero. Tensors are matched by name and by
 the module they belong to, never by shape.
@@ -94,8 +99,9 @@ def unfreeze_pseudo_router(backbone: nn.Module) -> list[str]:
 
     Training scripts unfreeze the backbone's blocks only, which leaves the stock router frozen as in stock training.
     The pseudo router is new and starts random, so it must train too, or the pseudo experts' mixing stays random.
-    It is the only new tensor outside the blocks that the model's output depends on (the final norm's pseudo weights
-    act on pseudo channels that no head reads). Returns the names made trainable; call it wherever the training
+    Apart from the final norm's `affine_weight_p` (read by the parity head, head_pseudo, and frozen with the rest of
+    the final norm, as its ordinary weights are), it is the only new tensor outside the blocks that the model's output
+    depends on. Returns the names made trainable; call it wherever the training
     model is rebuilt (training, evaluation, export), so the trainable set and the EMA order agree."""
     router = getattr(backbone, "routing_mlp_pseudo", None)
     if router is None:
@@ -290,14 +296,16 @@ def _check_symmetrised(model: nn.Module) -> None:
     if not backbones:
         raise ValueError("pseudo_start='symmetrised' needs a uma_o3 backbone with pseudo channels")
     for b in backbones:
-        need = {"pseudo_channels": (b.pseudo_channels, b.sphere_channels),
-                "pseudo_hidden_channels": (b.pseudo_hidden_channels, b.hidden_channels),
+        if b.pseudo_channels > b.sphere_channels:
+            raise ValueError(f"pseudo_start='symmetrised' needs pseudo_channels <= sphere_channels "
+                             f"({b.sphere_channels}), got {b.pseudo_channels}")
+        need = {"pseudo_hidden_channels": (b.pseudo_hidden_channels, b.hidden_channels),
                 "pseudo_num_experts": (getattr(b, "pseudo_num_experts", None), None),
                 "pseudo_gate": (b.pseudo_gate, "parity"), "pseudo_scalar_act": (b.pseudo_scalar_act, "pair"),
                 "pseudo_norm": (b.pseudo_norm, "pair")}
         bad = {k: v for k, (v, want) in need.items() if v != want}
         if bad:
-            raise ValueError(f"pseudo_start='symmetrised' needs pseudo widths equal to the ordinary ones, shared "
+            raise ValueError(f"pseudo_start='symmetrised' needs the pseudo hidden width equal to the ordinary one, shared "
                              f"experts and the parity nonlinearities: {', '.join(f'{k}={need[k][1]!r} (got {v!r})' for k, v in bad.items())}")
     for name, mod in model.named_modules():
         if isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0 and mod.pseudo_l0 != "none":
@@ -310,52 +318,82 @@ def _check_symmetrised(model: nn.Module) -> None:
 def _tie_pseudo_to_ordinary(model: nn.Module) -> list[str]:
     """pseudo_start="symmetrised", after the separation mapping: set every pseudo tensor to its ordinary twin (module
     docstring). Every source is a tensor of the loaded model, so experts (MOLE `weights`) are tied expert by expert.
-    Returns the names of the tied modules."""
+    With truncated pseudo channels (Cp < C) each pseudo weight is the leading slice of its twin. Returns the names of
+    the tied modules."""
     tied = []
 
     def copy_rows(dst, src, pairs):            # (dst start, src start, length) along the output rows
         for d, s_, n in pairs:
             _rows(dst, d, n).copy_(_rows(src, s_, n))
 
+    def copy_m0(dst, src, n_l, rows, cols):    # (..., n_l out, n_l in) l-major: src's rows / cols per coefficient
+        o, i = src.shape[-2] // n_l, src.shape[-1] // n_l
+        src = src.reshape(*src.shape[:-2], n_l, o, n_l, i).index_select(-3, rows).index_select(-1, cols)
+        dst.view(*dst.shape[:-2], n_l, len(rows), n_l, len(cols)).copy_(src)
+
     for name, mod in model.named_modules():
         if isinstance(mod, Edgewise) and mod.pseudo_channels > 0:
             for role, conv in ((1, mod.so2_conv_1), (2, mod.so2_conv_2)):
                 # m > 0: the separation start filled W2_op (conv1) or W2_po (conv2); the other gets the same W2
+                c, cp = conv.sphere_channels, conv.pseudo_channels                  # inputs
+                h, hp = conv.m_output_channels, conv.m_output_pseudo_channels     # outputs
+                dev = _weight(conv.fc_m0).device
+                # the ordinary twin of every pseudo input and output channel. conv1's inputs are the edge message
+                # [O_src, O_dst | P_src, P_dst] (2C | 2Cp), so with Cp < C its twins are 0..Cp and C..C + Cp
+                if role == 1:
+                    half, half_p = c // 2, cp // 2
+                    twin_in = torch.cat((torch.arange(half_p), half + torch.arange(half_p))).to(dev)
+                else:
+                    twin_in = torch.arange(cp, device=dev)
+                twin_out = torch.arange(hp, device=dev)
                 for m_conv in conv.so2_m_conv:
-                    b = _fc_blocks(m_conv)
-                    (b["W2_po"] if role == 1 else b["W2_op"]).copy_(b["W2_op"] if role == 1 else b["W2_po"])
-                    b["neg_W1_pp"].copy_(-b["W1_oo"])
+                    b = _fc_blocks(m_conv)             # each (..., L, out, L, in)
+                    if role == 1:                      # W2_po (H x 2Cp): W2 (held in W2_op, Hp = H rows) on the twins
+                        b["W2_po"].copy_(b["W2_op"].index_select(-1, twin_in))
+                    else:                              # W2_op (Cp x H): W2 (held in W2_po, Hp = H columns) on the twins
+                        b["W2_op"].copy_(b["W2_po"].index_select(-3, twin_out))
+                    b["neg_W1_pp"].copy_(-b["W1_oo"].index_select(-3, twin_out).index_select(-1, twin_in))
                 # m = 0: fc_m0_p = the m = 0 output rows of fc_m0 (no bias), after the gate rows in conv1
                 w = _weight(conv.fc_m0)
                 extra = conv.extra_m0_output_channels or 0
-                _weight(conv.fc_m0_p).copy_(_rows(w, extra, w.shape[-2] - extra))
+                n0 = conv.lmax + 1                                                  # m = 0 coefficients
+                copy_m0(_weight(conv.fc_m0_p), _rows(w, extra, w.shape[-2] - extra), n0, twin_out, twin_in)
                 if role == 1:
-                    lmax, h, hp = conv.lmax, conv.m_output_channels, conv.m_output_pseudo_channels
-                    # odd gate logits = the ordinary gate rows (no bias); layout (lmax, H) from (lmax, H + Hp)
-                    copy_rows(_weight(conv.fc_m0_p_gate), w, [(l * h, l * (h + hp), h) for l in range(lmax)])
-                    # radial weights of the pseudo inputs = those of their ordinary twins
+                    lmax = conv.lmax
+                    # odd gate logits = the ordinary gate rows (no bias) on the twins of the pseudo inputs; rows
+                    # (lmax, H) from (lmax, H + Hp), columns (n0, 2Cp) from (n0, 2C)
+                    gates = torch.cat([_rows(w, l * (h + hp), h) for l in range(lmax)], dim=-2)
+                    g = _weight(conv.fc_m0_p_gate)
+                    g.view(*g.shape[:-1], n0, cp).copy_(
+                        gates.reshape(*gates.shape[:-1], n0, c).index_select(-1, twin_in))
+                    # radial weights of the pseudo inputs = those of their twins: rows [m0 O (n0 2C), m0 P (n0 2Cp),
+                    # then per m > 0 coefficient [O 2C | P 2Cp]]
                     last = [m for m in conv.rad_func.modules() if isinstance(m, nn.Linear)][-1]
-                    c, cp = conv.sphere_channels, conv.pseudo_channels
-                    pairs = [(conv.fc_m0.in_features, 0, conv.fc_m0.in_features)]
+                    dst_rows = [conv.fc_m0.in_features + l * cp + torch.arange(cp, device=dev) for l in range(n0)]
+                    src_rows = [l * c + twin_in for l in range(n0)]
                     start = conv.fc_m0.in_features + conv.fc_m0_p.in_features
                     for m_conv in conv.so2_m_conv:
-                        L = m_conv.num_coefficients
-                        pairs += [(start + l * (c + cp) + c, start + l * (c + cp), c) for l in range(L)]
-                        start += L * (c + cp)
+                        for l in range(m_conv.num_coefficients):
+                            dst_rows.append(start + c + torch.arange(cp, device=dev))
+                            src_rows.append(start + twin_in)
+                            start += c + cp
+                    dst_rows, src_rows = torch.cat(dst_rows), torch.cat(src_rows)
                     for t in (last.weight, last.bias):
-                        copy_rows(t, t, pairs)
+                        t[dst_rows] = t[src_rows]
             tied.append(f"{name} (conv1, conv2)")
         elif isinstance(mod, SpectralAtomwise) and mod.pseudo_channels > 0:
             lmax, h, hp = mod.lmax, mod.hidden_channels, mod.pseudo_hidden_channels
             lin = mod.scalar_mlp[0]
             for t in (lin.weight, lin.bias):          # each pseudo channel's own gate = its twin's
                 copy_rows(t, t, [(l * (h + hp) + h, l * (h + hp), h) for l in range(lmax)])
-            copy_rows(mod.scalar_mlp_p.weight, lin.weight, [(l * h, l * (h + hp), h) for l in range(lmax)])
-            for so3 in (mod.so3_linear_1, mod.so3_linear_2):
-                so3.weight_p.copy_(so3.weight)
+            cp = mod.pseudo_channels
+            gates = torch.cat([_rows(lin.weight, l * (h + hp), h) for l in range(lmax)], dim=-2)
+            mod.scalar_mlp_p.weight.copy_(gates[:, :cp])
+            for so3 in (mod.so3_linear_1, mod.so3_linear_2):         # (lmax + 1, out, in): the leading slice
+                so3.weight_p.copy_(so3.weight[:, :so3.weight_p.shape[1], :so3.weight_p.shape[2]])
             tied.append(name)
         elif isinstance(mod, EquivariantRMSNormArraySphericalHarmonicsV2) and mod.pseudo_channels > 0 and mod.affine:
-            mod.affine_weight_p.copy_(mod.affine_weight)
+            mod.affine_weight_p.copy_(mod.affine_weight[:, :mod.pseudo_channels])
             tied.append(name)
         elif isinstance(mod, TimeFiLM) and mod.pseudo_channels > 0:
             last = mod.mlp[-1]                         # rows [bias C | scale C | scale_p Cp]
@@ -374,6 +412,6 @@ def _tie_pseudo_to_ordinary(model: nn.Module) -> list[str]:
                     layer.gate_proj_own_p.bias.copy_(layer.gate_proj.bias[:cp])
                     layer.gate_proj_odd.weight.copy_(layer.gate_proj.weight[:, :cp])
                 else:
-                    layer.weight_p.copy_(layer.weight)
+                    layer.weight_p.copy_(layer.weight[:, :cp, :cp])
             tied.append(name)
     return tied

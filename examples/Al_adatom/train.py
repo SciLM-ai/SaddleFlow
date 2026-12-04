@@ -30,12 +30,13 @@ The uma_o3 nonlinearity switches (all off by default, each with --pseudo-channel
 logits include pseudoscalars, so pseudo x pseudo reaches the ordinary channels), --pseudo-scalar-act pair (the l = 0
 SiLU run on each ordinary/pseudo pair), --pseudo-norm pair (each norm's statistic on e +- o), --pseudo-film-l0 none
 (the time-FiLM leaves pseudo l = 0 alone) and --head-pseudo (the velocity head reads the pseudo channels too). With all
-of them, pseudo widths equal to FM2's (128) and shared experts, --pseudo-start symmetrised starts at exactly the
-mirror-averaged FM2, (v(x) - v(-x)) / 2 (saddleflow.models.uma_o3.from_stock):
+of them, the pseudo hidden width equal to FM2's (128) and shared experts, --pseudo-start symmetrised starts at the
+mirror-averaged FM2, (v(x) - v(-x)) / 2: exactly with --pseudo-channels 128, truncated below (the odd parts of channels
+--pseudo-channels.. dropped after every layer; saddleflow.models.uma_o3.from_stock):
 
-    python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_symmetrised \
-        --pseudo-channels 128 --pseudo-start symmetrised --pseudo-gate parity --pseudo-scalar-act pair \
-        --pseudo-norm pair --pseudo-film-l0 none --head-pseudo
+    python examples/Al_adatom/train.py --output-dir examples/Al_adatom/runs/fm2_ft_symmetrised64 \
+        --pseudo-channels 64 --pseudo-hidden-channels 128 --pseudo-start symmetrised --pseudo-gate parity \
+        --pseudo-scalar-act pair --pseudo-norm pair --pseudo-film-l0 none --head-pseudo
 
 Soft-mode condition (saddleflow.flow.soft_modes; off unless --soft-modes is given): the backbone also takes a per-atom
 field through a zero-initialised HintFiLM before every time-FiLM block. A record starting at a minimum in --soft-modes
@@ -92,8 +93,8 @@ def parse_args():
     p.add_argument("--pseudo-start", choices=("zero", "conv_layer_separation", "symmetrised"), default="zero",
                    help="where FM2's W2 goes: dropped (zero) or into the hidden pseudo channels, so that the start is "
                         "FM2 with conv-layer separation (needs --pseudo-hidden-channels equal to FM2's 128); "
-                        "symmetrised: the start is the mirror-averaged FM2 (needs --pseudo-channels 128 and every "
-                        "switch below on)")
+                        "symmetrised: the start is the mirror-averaged FM2, exact with --pseudo-channels 128 and "
+                        "truncated below (needs --pseudo-hidden-channels 128 and every switch below on)")
     p.add_argument("--pseudo-gate", choices=("ordinary", "parity"), default="ordinary",
                    help="parity: gate logits also from pseudoscalars (odd logits, zero at the start)")
     p.add_argument("--pseudo-scalar-act", choices=("odd", "pair"), default="odd",

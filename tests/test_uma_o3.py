@@ -611,6 +611,22 @@ def test_paired_norm_is_the_stock_norm_without_pseudo_features():
         assert (rel(out[..., :c], stock(e)) < 1e-13) == close, kind
 
 
+def test_truncated_paired_norm_is_the_full_one_on_zero_padded_pseudo_channels():
+    """C_p < C: pseudo channel k is the odd part of channel k and the missing ones are zero, so the norm is the full
+    width one (C_p = C) on o padded with zeros, keeping the first C_p pseudo outputs; centring included."""
+    c, cp = 6, 4
+    full, trunc = _random_norm(c, c, "pair"), _random_norm(c, cp, "pair")
+    with torch.no_grad():
+        full.affine_weight.copy_(trunc.affine_weight)
+        full.affine_bias.copy_(trunc.affine_bias)
+        full.affine_weight_p[:, :cp].copy_(trunc.affine_weight_p)
+    g = torch.Generator().manual_seed(2)
+    e, o = torch.randn(5, 9, c, generator=g, dtype=torch.float64), torch.randn(5, 9, cp, generator=g, dtype=torch.float64)
+    out = trunc(torch.cat((e, o), -1))
+    ref = full(torch.cat((e, o, torch.zeros(5, 9, c - cp, dtype=torch.float64)), -1))
+    assert rel(out, ref[..., :c + cp]) < 1e-13
+
+
 @pytest.mark.parametrize("cp", [6, 4])
 def test_paired_norm_is_mirror_equivariant(cp):
     norm = _random_norm(6, cp, "pair")

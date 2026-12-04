@@ -7,7 +7,10 @@
 2. FM2's odd fraction: FM2 runs on x and I x once; at each block's output, e, o = (h(x) +- D(I) h(I x)) / 2 with
    D(I) = (-1)^l, and ||o|| / ||e|| is recorded. That is how much of FM2's internal content a zero start (pseudo
    channels at zero) throws away. The per-block o tensors are saved (--save-odd) for a later PCA.
-3. FM2's own float32 floor: the rotation-equivariance error of the stock velocity, |v(R x) - R v(x)| / |v(x)|, for one
+3. --step0 START:CP ...: instead of 1, how far each start is from FM2 and from FM2's mirror average at step 0, with
+   CP pseudo channels, 128 pseudo hidden channels and every switch on (zero, or symmetrised: exact at 128, truncated
+   below). Written to step0.json.
+4. FM2's own float32 floor: the rotation-equivariance error of the stock velocity, |v(R x) - R v(x)| / |v(x)|, for one
    random rotation R. The containment can be no tighter than this; --float64 removes it (up to the float32 that
    stays inside fairchem, ~1e-8).
 
@@ -58,6 +61,8 @@ def parse_args():
     p.add_argument("--float64", action="store_true", help="run every model in float64 (twice the memory)")
     p.add_argument("--per-block", action="store_true",
                    help="also compare the symmetrised model with the mirror average at every block's output")
+    p.add_argument("--step0", nargs="+", default=None, metavar="START:CP",
+                   help="compare these starts at step 0 (e.g. symmetrised:64 zero:64) instead of the exactness check")
     p.add_argument("--save-odd", action="store_true", help="save the per-block odd parts o (float16) for a PCA")
     p.add_argument("--out", required=True)
     return p.parse_args()
@@ -156,6 +161,8 @@ def main():
     state = load_file(str(init / "model.safetensors"))
     del stock, captured
 
+    if args.step0:
+        return step0(args, config, state, items, refs, out, t0)
     c = config["backbone"]["sphere_channels"]
     config["backbone"] = {**config["backbone"], "pseudo_channels": c,
                           "pseudo_hidden_channels": config["backbone"]["hidden_channels"], **SYMMETRISED}
@@ -200,6 +207,39 @@ def main():
           f"{summary['worst_rel_e']:.1e}, o {summary['worst_rel_o']:.1e}; median odd fraction by block "
           + " ".join(f"{f:.3f}" for f in summary["median_odd_fraction_by_block"])
           + f"; worst FM2 rotation floor {summary['worst_rotation_floor_v']:.1e}; {time.time() - t0:.0f} s; wrote {out}")
+
+
+def step0(args, config, state, items, refs, out, t0):
+    """Each start's step-0 velocity against FM2's and against FM2's mirror average (--step0)."""
+    summary = {"t": args.t, "sigma": args.sigma, "seed": args.seed, "dtype": str(torch.get_default_dtype()), "arms": {}}
+    for arm in args.step0:
+        start, cp = arm.split(":")
+        cfg = {**config, "backbone": {**config["backbone"], "pseudo_channels": int(cp),
+                                      "pseudo_hidden_channels": config["backbone"]["hidden_channels"], **SYMMETRISED},
+               "pseudo_film_l0": "none", "head_pseudo": True}
+        torch.manual_seed(0)                                     # the zero start keeps random readers
+        model = SaddleFlow(cfg).to(torch.get_default_dtype())
+        load_stock_state(model, state, pseudo_start=start)
+        model.eval()
+        rows = []
+        with torch.no_grad():
+            for name, r, x, flag in items:
+                _, o, v = run(model, r, x, flag, args.t)
+                _, _, v_sym, v_stock = refs[name]
+                rows.append({"name": name, "vs_mirror_average": rel(v, v_sym), "vs_fm2": rel(v, v_stock),
+                             "fm2_vs_mirror_average": rel(v_stock, v_sym)})
+        med = {k: float(np.median([row[k] for row in rows])) for k in rows[0] if k != "name"}
+        al = [row for row in rows if row["name"].startswith("al")]
+        med_al = {k: float(np.median([row[k] for row in al])) for k in med} if al else {}
+        summary["arms"][arm] = {"median": med, "median_al": med_al, "rows": rows,
+                                "parameters": sum(p.numel() for p in model.parameters())}
+        print(f"[step0] {arm:16s} {summary['arms'][arm]['parameters'] / 1e9:.2f} B; median rel v vs mirror average "
+              f"{med['vs_mirror_average']:.3f} (Al {med_al.get('vs_mirror_average', float('nan')):.3f}), vs FM2 "
+              f"{med['vs_fm2']:.3f} (Al {med_al.get('vs_fm2', float('nan')):.3f}); FM2 vs mirror average "
+              f"{med['fm2_vs_mirror_average']:.3f}; {time.time() - t0:.0f} s", flush=True)
+        del model
+    (out / "step0.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"[step0] wrote {out / 'step0.json'}")
 
 
 if __name__ == "__main__":
