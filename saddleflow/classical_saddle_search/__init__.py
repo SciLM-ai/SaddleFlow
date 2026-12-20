@@ -10,7 +10,7 @@ from .dimer_runner import run_dimer
 from .free_dofs import FreeDOFs
 from .hint_climb import climb_along
 from .minimum_mode import MinimumModeEstimator
-from .pes_backend import PESBackend, QueryBudgetExceeded, make_uma_calculator
+from .pes_backend import PESBackend, QueryBudgetExceeded, make_merged_uma_evaluator, make_uma_calculator
 from .reflected_force import run_oracle_mmf
 from .result import evaluate_endpoint
 from .sella_runner import SearchStopped, run_sella
@@ -19,7 +19,7 @@ from .two_flow import run_two_flow
 
 __all__ = [
     "FreeDOFs", "PESBackend", "climb_along", "QueryBudgetExceeded", "MinimumModeEstimator",
-    "make_uma_calculator", "run_sella", "run_dimer", "run_oracle_mmf", "run_two_flow",
+    "make_uma_calculator", "make_merged_uma_evaluator", "run_sella", "run_dimer", "run_oracle_mmf", "run_two_flow",
     "evaluate_endpoint", "SearchStopped", "lowest_modes_block", "local_hessian",
     "central_curvature", "translation_basis",
 ]

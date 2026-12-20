@@ -38,6 +38,13 @@ Writes to <out-dir>:
 
 minima.traj and endpoints.json may also be written beforehand (examples/Al_adatom/connected_inputs.py does, for the
 Al(100) + adatom minimum and sample.py's endpoints): the checks then run on those endpoints with no rollout.
+
+A model trained with the soft-mode condition (its config has soft_condition; saddleflow.flow.soft_modes) gets, with
+--soft-condition random (its default), one condition per draw: the Hessian of each minimum on UMA-S-1.2 (3 x mobile
+atoms + 1 force calls, before the rollout), then for every draw a centre atom (--soft-centre: a random atom of the
+dataset's working ion, e.g. the Li of mp20bat, else a random mobile atom) and a random soft-weighted combination of the
+k softest modes around it (local modes within the model's radius, or global ones). No saddle is used. --soft-condition
+off runs the same model with the zero field. soft_condition.json records the settings and every draw's centre.
 """
 import argparse
 import csv
@@ -56,9 +63,10 @@ from ase.io import read, write
 from ase.optimize import FIRE
 
 from saddleflow.classical_saddle_search import MinimumModeEstimator, PESBackend, run_sella
-from saddleflow.classical_saddle_search.pes_backend import make_uma_calculator
+from saddleflow.classical_saddle_search.pes_backend import make_merged_uma_evaluator, make_uma_calculator
 from saddleflow.classical_saddle_search.verify import lowest_modes_block
 from saddleflow.data import MaterialsSaddlesDataset, TrajTripletDataset
+from saddleflow.flow.soft_modes import random_condition, soft_modes_batched
 
 REVISIONS = {"fm1": "main", "fm2": "fm2"}
 UMA = "uma-s-1p2"
@@ -95,6 +103,15 @@ def parse_args():
                    help="curvature at the endpoint and the refined point: the full Hessian, or the lowest --n-modes")
     p.add_argument("--n-modes", type=int, default=3, help="--hessian lowest: eigenpairs computed")
     p.add_argument("--max-barrier", type=float, default=MAX_BARRIER, help="eV: saddles above this do not count")
+    p.add_argument("--soft-condition", choices=["random", "off"], default=None,
+                   help="a model with a soft-mode condition input: random soft-mode combinations (the default for such "
+                        "a model), or the zero field")
+    p.add_argument("--soft-centre", choices=["working_ion", "random"], default="working_ion",
+                   help="centre of each draw's local modes: a random atom of the working ion (when the dataset names "
+                        "one), or a random mobile atom")
+    p.add_argument("--soft-condition-k", type=int, default=None, help="default: the model's training k")
+    p.add_argument("--soft-condition-radius", type=float, default=None, help="default: the model's training radius")
+    p.add_argument("--soft-condition-weighting", choices=["soft", "uniform"], default="soft")
     p.add_argument("--out-dir", help="default eval_connected/<model>_<dataset>_<n_minima>x<n_evals>_seed<seed>_eta<eta>"
                                      "[_lowest<n>][_barrier<eV>]")
     return p.parse_args()
@@ -114,6 +131,10 @@ def record_to_atoms(record):
     if fixed.any():
         atoms.set_constraint(FixAtoms(mask=fixed))
     atoms.info.update(task_name=record["task_name"], charge=int(record["charge"]), spin=int(record["spin"]))
+    meta = record.get("metadata") or {}
+    ion = ((meta.get("reactant_info") or {}).get("orig_info") or {}).get("working_ion")
+    if ion:                                   # mp20bat: the ion whose hops the dataset holds (--soft-centre)
+        atoms.info["working_ion"] = str(ion)
     return atoms
 
 
@@ -158,12 +179,56 @@ def roll_out(args, minima):
 
     model = load_model(args.model)
     mode = model.mode
-    proposals = model.propose(minima, n=args.n_evals, seed=args.seed)
+    condition = soft_conditions(args, model, minima)
+    proposals = model.propose(minima, n=args.n_evals, seed=args.seed, condition=condition)
     del model
     torch.cuda.empty_cache()
 
     return [dict(minimum=i, eval=j, positions=atoms.positions.tolist())
             for i, draws in enumerate(proposals) for j, atoms in enumerate(draws)], mode
+
+
+def soft_conditions(args, model, minima):
+    """One soft-mode condition per draw, (n_evals, N, 3) per minimum, or None (no condition input, or it is off)."""
+    cfg = model.config.get("soft_condition")
+    choice = args.soft_condition or ("random" if cfg else None)
+    if choice is not None and not cfg:
+        raise SystemExit(f"--soft-condition {choice}: {args.model} has no soft-mode condition input")
+    if choice is None:
+        return None
+    out = Path(args.out_dir_resolved)
+    k = int(args.soft_condition_k or cfg["k"])
+    radius = args.soft_condition_radius if args.soft_condition_radius is not None else cfg.get("radius")
+    record = dict(choice=choice, k=k, radius=radius, centre=args.soft_centre, weighting=args.soft_condition_weighting,
+                  draws=[])
+    if choice == "off":
+        (out / "soft_condition.json").write_text(json.dumps(record, indent=1))
+        return None
+    evaluate = {}
+    conditions = []
+    for i, atoms in enumerate(minima):
+        task = atoms.info.get("task_name", "omat")
+        if task not in evaluate:
+            evaluate[task] = make_merged_uma_evaluator(UMA, "cuda", task)
+        modes = soft_modes_batched(atoms, evaluate[task], batch_size=8)
+        rng = np.random.default_rng([args.seed, i])
+        ion = atoms.info.get("working_ion")
+        pool = np.flatnonzero(modes.mobile)
+        if args.soft_centre == "working_ion" and ion:
+            ions = pool[np.array(atoms.get_chemical_symbols())[pool] == ion]
+            pool = ions if len(ions) else pool
+        fields = []
+        for j in range(args.n_evals):
+            centre = int(rng.choice(pool))
+            m = modes if radius is None else modes.local(centre, float(radius))
+            fields.append(random_condition(m, min(k, len(m.eigenvalues)), rng, weighting=args.soft_condition_weighting))
+            record["draws"].append(dict(minimum=i, eval=j, centre=centre))
+        conditions.append(np.stack(fields))
+    del evaluate
+    (out / "soft_condition.json").write_text(json.dumps(record, indent=1))
+    print(f"[soft] {choice} conditions: k {k}, {'global' if radius is None else f'local r {radius} A'}, centre "
+          f"{args.soft_centre}, {len(minima)} minima x {args.n_evals} draws", flush=True)
+    return conditions
 
 
 # ---------------------------------------------------------------- checks on one endpoint
@@ -405,6 +470,7 @@ def main():
         name += f"_barrier{args.max_barrier:g}"
     out = Path(args.out_dir or f"eval_connected/{name}")
     out.mkdir(parents=True, exist_ok=True)
+    args.out_dir_resolved = str(out)
 
     # the minima
     minima_path = out / "minima.traj"

@@ -99,18 +99,20 @@ class PESBackend:
             self.set_coordinates(x)
 
 
-def make_uma_calculator(model="uma-s-1p2", device="cuda", task_name="omat"):
+def make_uma_calculator(model="uma-s-1p2", device="cuda", task_name="omat", inference_settings="default"):
     """Load one frozen pretrained UMA predictor; return scalar + batched access.
 
     Use the same FAIRChem converter and predictor for both access paths. Charge
     and spin are read from ASE metadata, just as in normal UMA calculations.
     The predictor handles coordinate autograd for forces internally: wrapping
     predict() in torch.inference_mode() would break conservative force models.
+    `inference_settings` is fairchem's (a name or an InferenceSettings): "default" keeps activation checkpointing on,
+    which saves memory and costs speed; the results do not depend on it.
     """
     from fairchem.core import FAIRChemCalculator, pretrained_mlip
     from fairchem.core.datasets.collaters.simple_collater import data_list_collater
 
-    predictor = pretrained_mlip.get_predict_unit(model, device=device)
+    predictor = pretrained_mlip.get_predict_unit(model, inference_settings=inference_settings, device=device)
     # Different FairChem releases expose the nn.Module directly or as a DDP
     # module. Prediction remains coordinate-differentiable for energy forces,
     # but this baseline never trains the potential's parameters.
@@ -133,3 +135,53 @@ def make_uma_calculator(model="uma-s-1p2", device="cuda", task_name="omat"):
         return energies, [forces[offsets[i]:offsets[i + 1]] for i in range(len(structures))]
 
     return calculator, batch_evaluate
+
+
+def make_merged_uma_evaluator(model="uma-s-1p2", device="cuda", task_name="omat"):
+    """Batched UMA energies and forces, fast for many structures of one composition (a finite-difference Hessian).
+
+    fairchem's mixture of experts is merged for the composition, charge and spin of the structures (inference setting
+    merge_mole) and activation checkpointing is off: on mp20bat cells on an RTX 4000 Ada, 8 structures per call take
+    29 ms each, against 85 ms one at a time with the default settings, and the forces agree to 1e-6 eV/A. A merged
+    model refuses another composition, so a copy of the unmerged model is kept and merged afresh whenever the
+    composition changes. Every call must hold structures of one composition. Returns `evaluate(structures) ->
+    (energies, list of forces)`, as the second value of make_uma_calculator.
+    """
+    import copy
+    from collections import Counter
+
+    from fairchem.core import FAIRChemCalculator, pretrained_mlip
+    from fairchem.core.datasets.collaters.simple_collater import data_list_collater
+    from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
+
+    settings = InferenceSettings(tf32=False, activation_checkpointing=False, merge_mole=True, compile=False,
+                                 external_graph_gen=False, internal_graph_gen_version=2)
+    predictor = pretrained_mlip.get_predict_unit(model, inference_settings=settings, device=device)
+    pristine = copy.deepcopy(predictor.model)
+    calculator = FAIRChemCalculator(predictor, task_name=task_name)
+    state = {"key": None}
+
+    def key_of(atoms):
+        return (tuple(sorted(Counter(atoms.numbers.tolist()).items())), atoms.info.get("charge", 0),
+                atoms.info.get("spin", 0))
+
+    def evaluate(structures):
+        keys = {key_of(atoms) for atoms in structures}
+        if len(keys) != 1:
+            raise ValueError("make_merged_uma_evaluator: one composition, charge and spin per call")
+        key = keys.pop()
+        if state["key"] is not None and key != state["key"]:
+            predictor.model = copy.deepcopy(pristine)     # unmerged; the next predict merges it for this composition
+            predictor.lazy_model_intialized = False
+        state["key"] = key
+        data = []
+        for atoms in structures:
+            predictor.validate_atoms_data(atoms, task_name)
+            data.append(calculator.a2g(atoms))
+        prediction = predictor.predict(data_list_collater(data, otf_graph=True))
+        energies = prediction["energy"].detach().cpu().numpy().reshape(-1)
+        forces = prediction["forces"].detach().cpu().numpy()
+        offsets = np.cumsum([0] + [len(atoms) for atoms in structures])
+        return energies, [forces[offsets[i]:offsets[i + 1]] for i in range(len(structures))]
+
+    return evaluate

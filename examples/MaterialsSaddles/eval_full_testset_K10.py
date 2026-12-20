@@ -107,7 +107,8 @@ def parse_args():
 # Mirrors sample_and_distance_eval.py::_build_loss_module exactly so the
 # safetensors keys align with the checkpoint architecture.
 
-def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> FlowMatchingLoss:
+def _build_loss_module(config: dict, device: str, inject_flag: bool = False,
+                       inject_hint: bool = False) -> FlowMatchingLoss:
     extras = config.get("extras", {})
     backbone_name = extras.get("backbone", "uma-s-1p2")
     inject_str = extras.get("early_time_film_blocks", "-2,-1")
@@ -186,7 +187,7 @@ def _build_loss_module(config: dict, device: str, inject_flag: bool = False) -> 
 
     backbone = TimeFiLMBackbone(
         raw_backbone, inject_block_indices=inject_blocks, inject_force=inject_force, inject_flag=inject_flag,
-        conv_layer_separation=bool(extras.get("conv_layer_separation", False)),
+        inject_hint=inject_hint, conv_layer_separation=bool(extras.get("conv_layer_separation", False)),
         pseudo_film_l0=extras.get("pseudo_film_l0") or "scale",
     ).to(device)
     attn = GlobalAttn(
@@ -281,8 +282,11 @@ def load_model(ckpt_dir: Path, device: str, use_ema: bool = False):
           f"delta_C={config['extras'].get('delta_endpoint_channels')} "
           f"force_C={config['extras'].get('force_field_channels')}")
     state = load_file(str(ckpt_dir / "model.safetensors"))
-    # A model trained with the per-atom flag input (train.py --inject-flag) carries backbone.flag_films.*.
-    loss_module = _build_loss_module(config, device, inject_flag=any(k.startswith("backbone.flag_films.") for k in state))
+    # A model trained with the per-atom flag input (train.py --inject-flag) carries backbone.flag_films.*, one with
+    # the soft-mode condition (train.py --soft-modes) backbone.hint_films.*.
+    loss_module = _build_loss_module(config, device,
+                                     inject_flag=any(k.startswith("backbone.flag_films.") for k in state),
+                                     inject_hint=any(k.startswith("backbone.hint_films.") for k in state))
     missing, unexpected = loss_module.load_state_dict(state, strict=False)
     print(f"[load] loaded {len(state)} tensors  "
           f"missing={len(missing)}  unexpected={len(unexpected)}")

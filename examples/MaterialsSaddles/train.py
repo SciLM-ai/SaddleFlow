@@ -446,6 +446,19 @@ def parse_args():
                         "edge message keeps only its mirror-commuting part: mirror-equivariant by construction, no new "
                         "parameters (saddleflow.models.conv_layer_separation; built by TimeFiLMBackbone, needs "
                         "--early-time-film). Excludes --parity-even")
+    # Soft-mode condition (saddleflow.flow.soft_modes), as in examples/Al_adatom/train.py: a per-atom field through a
+    # zero-initialised HintFiLM before every time-FiLM block. A record whose start has modes in --soft-modes
+    # (examples/MaterialsSaddles/soft_modes.py writes them, keyed by the endpoint's ms_id) trains with its start ->
+    # saddle displacement projected onto the k softest modes; the rest, and a --soft-condition-drop-prob share, with
+    # the zero field. The new layers train with the head (--learning-rate).
+    p.add_argument("--soft-modes", nargs="+", default=None,
+                   help="soft-mode condition: .npz chunks or directories of them (soft_modes.py); off when not given")
+    p.add_argument("--soft-condition-k", type=int, default=4, help="softest modes the condition is projected onto")
+    p.add_argument("--soft-condition-radius", type=float, default=None,
+                   help="local soft modes within this radius (A) of the most-moving atom; default: global modes")
+    p.add_argument("--soft-condition-tilt", type=float, default=0.0, help="cone of the training condition (degrees)")
+    p.add_argument("--soft-condition-drop-prob", type=float, default=0.2,
+                   help="share of records with modes trained with the zero field anyway")
     # uma_o3 (saddleflow.models.uma_o3.options). Excludes --conv-layer-separation and --parity-even. Starts from the
     # release given with --init-weights, or without it from the pretrained --backbone (base UMA-M, as FM1 started:
     # the start applies to the backbone, the time-FiLM and head start fresh)
@@ -716,6 +729,19 @@ def main():
         test_dataset.delta_norm_mean = weighted_delta_norm
     print(f"[train] split sizes: train={len(train_idxs):,} val={len(val_idxs):,} "
           f"test={len(test_idxs):,}")
+    soft = args.soft_modes is not None
+    if soft:
+        # Every split gets the field (the loss reads it from every record when the backbone takes one); starts with
+        # no stored modes (e.g. the test split) get the zero field.
+        from saddleflow.flow.soft_modes import SoftConditionDataset, SoftModeStore
+        store = SoftModeStore(args.soft_modes)
+        wrap = lambda d: None if d is None else SoftConditionDataset(
+            d, store, k=args.soft_condition_k, tilt_deg=args.soft_condition_tilt,
+            drop_prob=args.soft_condition_drop_prob, radius=args.soft_condition_radius)
+        train_dataset, val_dataset, test_dataset = wrap(train_dataset), wrap(val_dataset), wrap(test_dataset)
+        print(f"[train] soft-mode condition: {len(store):,} minima with modes; k {args.soft_condition_k}, "
+              f"{'global' if args.soft_condition_radius is None else f'local r {args.soft_condition_radius} A'}, "
+              f"tilt {args.soft_condition_tilt} deg, drop {args.soft_condition_drop_prob}")
     # ------------------------------------------------------------------------
 
     print(f"[train] mode 1 — product-conditional (v6 default architecture)")
@@ -826,7 +852,7 @@ def main():
         inject_idx = [int(x) for x in args.early_time_film_blocks.split(",")]
         backbone = TimeFiLMBackbone(
             raw_backbone, inject_block_indices=inject_idx,
-            inject_force=args.force_film, inject_flag=args.inject_flag,
+            inject_force=args.force_film, inject_flag=args.inject_flag, inject_hint=soft,
             conv_layer_separation=args.conv_layer_separation, pseudo_film_l0=args.pseudo_film_l0,
         ).to(args.device)
         from saddleflow.models.conv_layer_separation import check_mode
@@ -834,8 +860,9 @@ def main():
               f"at blocks {inject_idx}  force_film={args.force_film}  "
               f"mode={check_mode(backbone, args.conv_layer_separation)}")
     else:
-        if args.force_film or args.inject_flag or args.conv_layer_separation:
-            raise SystemExit("--force-film, --inject-flag and --conv-layer-separation require --early-time-film")
+        if args.force_film or args.inject_flag or args.conv_layer_separation or soft:
+            raise SystemExit("--force-film, --inject-flag, --conv-layer-separation and --soft-modes require "
+                             "--early-time-film")
         backbone = raw_backbone
 
     if args.parity_even:
@@ -946,6 +973,8 @@ def main():
         if args.inject_flag:
             for lin in backbone.flag_films:
                 head_attn_params += list(lin.parameters())
+        if soft:
+            head_attn_params += list(backbone.hint_films.parameters())
     n_head_attn = sum(p.numel() for p in head_attn_params if p.requires_grad)
     print(f"[train] backbone K{raw_backbone.num_layers}L{lmax} (sphere_channels={sc})")
     print(f"[train] trainable: head+attn(+early_film) = {n_head_attn:,}  "
@@ -1137,6 +1166,10 @@ def main():
             "init_weights": args.init_weights,
             "parity_even": args.parity_even,
             "conv_layer_separation": bool(args.conv_layer_separation),
+            # export_pretrained.py writes this as the release's soft_condition (from_pretrained builds the input)
+            "soft_condition": ({"k": args.soft_condition_k, "radius": args.soft_condition_radius,
+                                "tilt": args.soft_condition_tilt, "drop_prob": args.soft_condition_drop_prob,
+                                "modes": args.soft_modes} if soft else None),
             # uma_o3: the backbone settings rebuild it (eval_full_testset_K10.load_model, export_pretrained.py)
             "pseudo_channels": int(args.pseudo_channels),
             "pseudo_hidden_channels": o3_cfg["pseudo_hidden_channels"] if pseudo else None,

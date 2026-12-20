@@ -67,6 +67,9 @@ def main():
         "weights": "live" if a.live else "ema",
         "training_run": Path(a.ckpt).resolve().parent.name,
     }
+    if ex.get("soft_condition"):
+        # from_pretrained builds the condition input from this key; the samplers read k and radius
+        config["soft_condition"] = ex["soft_condition"]
     if ex.get("o3_backbone"):
         # from_pretrained reads these two (the nonlinearity switches are in the backbone settings); pseudo_start
         # records how training started and is not needed to load

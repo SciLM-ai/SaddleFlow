@@ -16,15 +16,19 @@ A record whose start has no modes (e.g. a product minimum when only the reactant
 condition is dropped (`drop_prob`), gets the zero field: the model also learns to run with no condition.
 
     soft_modes(atoms, calculator)        Hessian at the minimum over the mobile atoms -> SoftModes
+    soft_modes_batched(atoms, evaluate)  the same Hessian, its displaced copies evaluated in batches (make_uma_calculator)
     SoftModes.save / SoftModes.load      .npz files (all modes kept; k is chosen when they are used)
     SoftModes.local(centre, radius)      local modes from the full Hessian's block (exact; no force calls)
     local_soft_modes(atoms, calc, ...)   local modes from force calls over the region only (3 x region atoms + 1)
     SoftModeTable(list of SoftModes)     finds the modes of a structure (same numbers, every atom within 0.05 A)
+    SoftModeStore(.npz chunks)           the modes of many minima keyed by id (a MaterialsSaddles endpoint's ms_id)
     SoftConditionDataset(dataset, ...)   adds `hint_field` to every record of a training dataset
 """
 
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,12 +133,47 @@ def soft_modes(atoms, calculator, eps: float = 0.01) -> SoftModes:
     x = pes.dofs.pack(atoms.get_positions())
     free = np.flatnonzero(pes.dofs.free)
     H, coords, _ = local_hessian(pes, x, free, eps=eps)
-    n = len(free)
-    if not np.array_equal(coords, np.arange(3 * n)):
+    if not np.array_equal(coords, np.arange(3 * len(free))):
         raise RuntimeError("the Hessian's coordinates are not the mobile atoms in order")
+    fixed_any = any(isinstance(c, FixAtoms) and len(c.get_indices()) for c in atoms.constraints)
+    return _modes_from_hessian(atoms, H, free, fixed_any)
+
+
+def soft_modes_batched(atoms, evaluate, eps: float = 0.01, batch_size: int = 32) -> SoftModes:
+    """`soft_modes` with the 3 x (mobile atoms) + 1 force calls made in batches: `evaluate(structures)` returns
+    (energies, list of forces), as the second value of saddleflow.classical_saddle_search.make_uma_calculator. The same
+    forward-difference Hessian (step `eps`, A), symmetrised, over the atoms FixAtoms leaves free."""
+    from ase.constraints import FixAtoms
+
+    fixed = np.zeros(len(atoms), bool)
+    for c in atoms.constraints:
+        if isinstance(c, FixAtoms):
+            fixed[c.get_indices()] = True
+    free = np.flatnonzero(~fixed)
+    coords = [(a, c) for a in free for c in range(3)]
+    base = atoms.copy()
+    base.calc = None
+    structures = [base]
+    for a, c in coords:
+        moved = base.copy()
+        moved.positions[a, c] += eps
+        structures.append(moved)
+    forces = []
+    for i in range(0, len(structures), batch_size):
+        forces += evaluate(structures[i:i + batch_size])[1]
+    f0 = np.asarray(forces[0])[free].reshape(-1)
+    H = np.empty((len(coords), len(coords)))
+    for col in range(len(coords)):
+        H[:, col] = -(np.asarray(forces[col + 1])[free].reshape(-1) - f0) / eps
+    return _modes_from_hessian(atoms, 0.5 * (H + H.T), free, bool(fixed.any()))
+
+
+def _modes_from_hessian(atoms, H, free, fixed_any: bool) -> SoftModes:
+    """SoftModes from the Hessian over the coordinates of the atoms `free` (in order); without fixed atoms the three
+    uniform translations are projected out."""
+    n = len(free)
     mobile = np.zeros(len(atoms), bool)
     mobile[free] = True
-    fixed_any = any(isinstance(c, FixAtoms) and len(c.get_indices()) for c in atoms.constraints)
     if fixed_any:
         values, V = np.linalg.eigh(H)
     else:                                                   # project out the three uniform translations
@@ -205,10 +244,17 @@ def _largest_distance(a, b, cell):
 
 
 class SoftModeTable:
-    """The minima that have modes; `find` returns the modes of a structure, or None."""
+    """The minima that have modes; `find` returns the modes of a structure, or None. It compares a structure with every
+    minimum in turn: for a few minima (one surface); SoftModeStore is the one for a dataset."""
+
+    cache_records = True
 
     def __init__(self, minima: list[SoftModes]):
         self.minima = list(minima)
+
+    def lookup(self, record: dict) -> SoftModes | None:
+        """The modes of a training record's start."""
+        return self.find(record["start_pos"].numpy(), record["Z"].numpy())
 
     @classmethod
     def load(cls, paths) -> SoftModeTable:
@@ -224,6 +270,92 @@ class SoftModeTable:
         return None
 
 
+def endpoint_ms_id(record: dict) -> int | None:
+    """The ms_id of a MaterialsSaddles record's start: the reactant's for R2S records, the product's for P2S ones."""
+    side = {"R2S": "reactant_info", "P2S": "product_info"}.get(record.get("role"))
+    info = (record.get("metadata") or {}).get(side) or {}
+    return int(info["ms_id"]) if "ms_id" in info else None
+
+
+class SoftModeStore:
+    """The modes of many minima, keyed by an integer id: for MaterialsSaddles, each endpoint's ms_id
+    (examples/MaterialsSaddles/soft_modes.py writes them). `paths`: .npz chunk files, or directories of them. A chunk
+    holds, for every id, `<id>.positions`, `.numbers`, `.cell`, `.mobile`, `.eigenvalues` and `.modes` (float32).
+
+    `lookup(record)` finds a training record's start by its ms_id and checks that the stored minimum is that structure
+    (the same numbers, every atom within SAME_MINIMUM); it returns None for a start that has no modes. Files are opened
+    in each process on first use (DataLoader workers included), and the last `cache_size` minima are kept in memory.
+    """
+
+    cache_records = False          # SoftConditionDataset keeps no per-record copy: the store has its own small cache
+
+    FIELDS = ("positions", "numbers", "cell", "mobile", "eigenvalues", "modes")
+
+    def __init__(self, paths, cache_size: int = 256):
+        paths = [paths] if isinstance(paths, (str, Path)) else list(paths)
+        files = []
+        for p in map(Path, paths):
+            files += sorted(p.glob("*.npz")) if p.is_dir() else [p]
+        if not files:
+            raise FileNotFoundError(f"no .npz files in {paths}")
+        self.files = [str(f) for f in files]
+        self.index: dict[int, int] = {}
+        for i, f in enumerate(self.files):
+            with np.load(f) as z:
+                for name in z.files:
+                    if name.endswith(".eigenvalues"):
+                        self.index[int(name.split(".")[0])] = i
+        self.cache_size = int(cache_size)
+        self._handles: dict[int, np.lib.npyio.NpzFile] = {}
+        self._pid = None
+        self._cache: OrderedDict[int, SoftModes] = OrderedDict()
+
+    def __len__(self):
+        return len(self.index)
+
+    def __contains__(self, key):
+        return int(key) in self.index
+
+    @staticmethod
+    def save_chunk(path, minima: dict[int, SoftModes]):
+        arrays = {}
+        for key, m in minima.items():
+            for field in SoftModeStore.FIELDS:
+                value = getattr(m, field)
+                arrays[f"{int(key)}.{field}"] = value.astype(np.float32) if field == "modes" else value
+        np.savez(path, **arrays)
+
+    def get(self, key: int) -> SoftModes | None:
+        key = int(key)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        if key not in self.index:
+            return None
+        if self._pid != os.getpid():                # a forked worker opens its own file handles
+            self._handles, self._pid = {}, os.getpid()
+        i = self.index[key]
+        if i not in self._handles:
+            self._handles[i] = np.load(self.files[i])
+        z = self._handles[i]
+        m = SoftModes(**{field: np.asarray(z[f"{key}.{field}"]) for field in self.FIELDS})
+        m.modes = m.modes.astype(np.float64)
+        self._cache[key] = m
+        if len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
+        return m
+
+    def lookup(self, record: dict) -> SoftModes | None:
+        key = endpoint_ms_id(record)
+        m = None if key is None else self.get(key)
+        if m is None:
+            return None
+        positions, numbers = record["start_pos"].numpy().astype(float), record["Z"].numpy()
+        if not (np.array_equal(m.numbers, numbers) and _largest_distance(positions, m.positions, m.cell) < SAME_MINIMUM):
+            raise ValueError(f"ms_id {key}: the stored minimum is not this record's start")
+        return m
+
+
 class SoftConditionDataset(torch.utils.data.Dataset):
     """Wrap a training dataset so every record carries `hint_field` (N, 3), the soft-mode condition of its start.
 
@@ -231,7 +363,7 @@ class SoftConditionDataset(torch.utils.data.Dataset):
     -> saddle) within this radius (A); tilt_deg: cone of the training condition; drop_prob: share of records with
     modes given the zero field anyway. Records whose start is not in `table` always get the zero field. `hint_field`
     is a function of the record's start -> saddle displacement only, so it is the same whatever start the
-    flow-matching recipe then draws.
+    flow-matching recipe then draws. `table` is a SoftModeTable or a SoftModeStore (anything with `lookup(record)`).
     """
 
     def __init__(self, dataset, table: SoftModeTable, k: int, tilt_deg: float = 0.0, drop_prob: float = 0.0,
@@ -246,13 +378,17 @@ class SoftConditionDataset(torch.utils.data.Dataset):
         return len(self.dataset)
 
     def __getattr__(self, name):                  # stats_cache, num_triplets, ... of the wrapped dataset
-        if name == "dataset":
+        # Never forward special names: DataLoader fetches through a dataset's __getitems__ when it has one, and
+        # forwarding Subset's would bypass __getitem__ and drop hint_field.
+        if name == "dataset" or name.startswith("__"):
             raise AttributeError(name)
         return getattr(self.dataset, name)
 
     def modes_of(self, idx: int, record: dict) -> SoftModes | None:
+        if not getattr(self.table, "cache_records", True):
+            return self.table.lookup(record)
         if idx not in self._cache:
-            self._cache[idx] = self.table.find(record["start_pos"].numpy(), record["Z"].numpy())
+            self._cache[idx] = self.table.lookup(record)
         return self._cache[idx]
 
     def __getitem__(self, idx):

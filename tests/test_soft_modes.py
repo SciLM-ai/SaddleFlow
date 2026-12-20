@@ -13,11 +13,14 @@ from saddleflow.flow.soft_modes import (
     ball,
     local_soft_modes,
     SoftModes,
+    SoftModeStore,
     SoftModeTable,
     captured_share,
+    endpoint_ms_id,
     project_condition,
     random_condition,
     soft_modes,
+    soft_modes_batched,
 )
 
 
@@ -65,6 +68,76 @@ def test_save_load_and_table(fixed_modes, tmp_path):
     assert table.find(at.positions + np.array([12.0, 0, 0]), at.numbers) is not None          # another image
     far = at.positions.copy(); far[4] += 0.3
     assert table.find(far, at.numbers) is None
+
+
+def _emt_batch(structures):
+    """make_uma_calculator's batched access, with EMT."""
+    forces, energies = [], []
+    for at in structures:
+        at = at.copy(); at.calc = EMT()
+        forces.append(at.get_forces(apply_constraint=False)); energies.append(at.get_potential_energy())
+    return np.array(energies), forces
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_batched_hessian_is_the_serial_one(fixed):
+    at = _cluster(fixed)
+    serial = soft_modes(at, EMT(), eps=1e-3)
+    batched = soft_modes_batched(at, _emt_batch, eps=1e-3, batch_size=4)       # several batches, the last one short
+    assert np.allclose(batched.eigenvalues, serial.eigenvalues, atol=1e-8)
+    assert np.array_equal(batched.mobile, serial.mobile)
+    overlap = np.abs(_flat(batched) @ _flat(serial).T)                        # the same modes, up to sign
+    assert np.allclose(np.diag(overlap), 1.0, atol=1e-6)
+
+
+def _ms_record(start, saddle, Z, role, ms_id):
+    side = {"R2S": "reactant_info", "P2S": "product_info"}[role]
+    return {"start_pos": torch.as_tensor(start, dtype=torch.float32),
+            "saddle_un_pos": torch.as_tensor(saddle, dtype=torch.float32), "Z": torch.as_tensor(Z), "role": role,
+            "metadata": {side: {"ms_id": ms_id}}}
+
+
+def test_store_finds_starts_by_ms_id(fixed_modes, tmp_path):
+    at, m = fixed_modes
+    SoftModeStore.save_chunk(tmp_path / "c0.npz", {101: m})
+    SoftModeStore.save_chunk(tmp_path / "c1.npz", {202: m})
+    store = SoftModeStore(tmp_path)
+    assert len(store) == 2 and 101 in store and 303 not in store
+    saddle = at.positions.copy(); saddle[4, 0] += 0.7
+    r = _ms_record(at.positions + np.array([12.0, 0, 0]), saddle, at.numbers, "P2S", 202)     # another image
+    assert endpoint_ms_id(r) == 202
+    got = store.lookup(r)
+    assert np.allclose(got.eigenvalues, m.eigenvalues) and np.allclose(got.modes, m.modes, atol=1e-6)
+    assert store.lookup(_ms_record(at.positions, saddle, at.numbers, "R2S", 303)) is None           # no modes
+    far = at.positions.copy(); far[4] += 0.3
+    with pytest.raises(ValueError, match="not this record's start"):
+        store.lookup(_ms_record(far, saddle, at.numbers, "R2S", 101))
+
+
+def test_dataset_on_a_store(fixed_modes, tmp_path):
+    at, m = fixed_modes
+    SoftModeStore.save_chunk(tmp_path / "c0.npz", {7: m})
+    saddle = at.positions.copy(); saddle[4, 0] += 0.7
+    records = [_ms_record(at.positions, saddle, at.numbers, "R2S", 7),
+               _ms_record(at.positions, saddle, at.numbers, "P2S", 8)]
+    base = type("L", (torch.utils.data.Dataset,), {"__len__": lambda self: 2, "__getitem__": lambda self, i: records[i]})()
+    ds = SoftConditionDataset(base, SoftModeStore(tmp_path), k=4)
+    expect = project_condition((saddle - at.positions) * m.mobile[:, None], m.basis(4))
+    assert np.allclose(ds[0]["hint_field"].numpy(), expect, atol=1e-5)
+    assert torch.equal(ds[1]["hint_field"], torch.zeros(5, 3))
+    assert not ds._cache                                      # the store keeps its own cache, not one per record
+
+
+def test_dataloader_over_a_subset_keeps_the_field(fixed_modes, tmp_path):
+    """train.py wraps Subsets; DataLoader must fetch through the wrapper, not through Subset.__getitems__."""
+    at, m = fixed_modes
+    SoftModeStore.save_chunk(tmp_path / "c0.npz", {7: m})
+    saddle = at.positions.copy(); saddle[4, 0] += 0.7
+    records = [_ms_record(at.positions, saddle, at.numbers, "R2S", 7)] * 3
+    base = type("L", (torch.utils.data.Dataset,), {"__len__": lambda self: 3, "__getitem__": lambda self, i: records[i]})()
+    ds = SoftConditionDataset(torch.utils.data.Subset(base, [0, 1, 2]), SoftModeStore(tmp_path), k=4)
+    batch = next(iter(torch.utils.data.DataLoader(ds, batch_size=2, collate_fn=lambda b: b)))
+    assert all("hint_field" in r for r in batch)
 
 
 def test_projection_in_span_and_normalised(fixed_modes):
