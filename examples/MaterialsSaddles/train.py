@@ -459,6 +459,11 @@ def parse_args():
     p.add_argument("--soft-condition-tilt", type=float, default=0.0, help="cone of the training condition (degrees)")
     p.add_argument("--soft-condition-drop-prob", type=float, default=0.2,
                    help="share of records with modes trained with the zero field anyway")
+    p.add_argument("--soft-condition-fraction", type=float, default=1.0,
+                   help="keep the modes of only this share of the minima (a fixed, seeded subset by ms_id); the rest "
+                        "train with the zero field on every visit, as when modes are affordable for only part of a "
+                        "large dataset. Not the same as --soft-condition-drop-prob, which is redrawn on every visit")
+    p.add_argument("--soft-condition-subset-seed", type=int, default=0, help="seed of the --soft-condition-fraction subset")
     # uma_o3 (saddleflow.models.uma_o3.options). Excludes --conv-layer-separation and --parity-even. Starts from the
     # release given with --init-weights, or without it from the pretrained --backbone (base UMA-M, as FM1 started:
     # the start applies to the backbone, the time-FiLM and head start fresh)
@@ -735,6 +740,16 @@ def main():
         # no stored modes (e.g. the test split) get the zero field.
         from saddleflow.flow.soft_modes import SoftConditionDataset, SoftModeStore
         store = SoftModeStore(args.soft_modes)
+        if not 0.0 < args.soft_condition_fraction <= 1.0:
+            raise SystemExit("--soft-condition-fraction must lie in (0, 1]")
+        if args.soft_condition_fraction < 1.0:
+            import numpy as np
+            keys = sorted(store.index)
+            n_keep = round(args.soft_condition_fraction * len(keys))
+            order = np.random.default_rng(args.soft_condition_subset_seed).permutation(len(keys))[:n_keep]
+            store.index = {keys[i]: store.index[keys[i]] for i in sorted(order)}
+            print(f"[train] soft-mode condition on a fixed {args.soft_condition_fraction:.0%} of the minima: "
+                  f"{len(store.index):,} of {len(keys):,} (seed {args.soft_condition_subset_seed})")
         wrap = lambda d: None if d is None else SoftConditionDataset(
             d, store, k=args.soft_condition_k, tilt_deg=args.soft_condition_tilt,
             drop_prob=args.soft_condition_drop_prob, radius=args.soft_condition_radius)
@@ -1169,6 +1184,8 @@ def main():
             # export_pretrained.py writes this as the release's soft_condition (from_pretrained builds the input)
             "soft_condition": ({"k": args.soft_condition_k, "radius": args.soft_condition_radius,
                                 "tilt": args.soft_condition_tilt, "drop_prob": args.soft_condition_drop_prob,
+                                "fraction": args.soft_condition_fraction,
+                                "subset_seed": args.soft_condition_subset_seed,
                                 "modes": args.soft_modes} if soft else None),
             # uma_o3: the backbone settings rebuild it (eval_full_testset_K10.load_model, export_pretrained.py)
             "pseudo_channels": int(args.pseudo_channels),

@@ -17,6 +17,7 @@ Multi-GPU / multi-node come free via `accelerate launch`:
 import json
 import math
 import os
+import signal
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -365,6 +366,16 @@ def train(
         total_optim_steps = config.max_steps
     stop_now = False
 
+    # SIGUSR1 asks for a clean stop: finish the current step, save a step checkpoint, exit with STOP_EXIT_CODE.
+    # A chained Slurm job (examples/MaterialsSaddles/run_fm2_o3_mp20bat_rivanna.sh) forwards its warning before the
+    # time limit, so the next job resumes exactly where this one stopped instead of at the last periodic save.
+    stop_signal = {"hit": False}
+
+    def _on_stop_signal(signum, frame):
+        stop_signal["hit"] = True
+
+    signal.signal(signal.SIGUSR1, _on_stop_signal)
+
     # Benchmark timing state (active for either throughput bench or profiling).
     profile_active = bool(config.profile_output)
     bench_active = bool(config.bench_output) or profile_active
@@ -509,14 +520,21 @@ def train(
             # `accelerator.save_state` call inside _save_checkpoint is itself
             # rank-aware (sharded under FSDP). Triggered AFTER the step bump so
             # `meta.json` records the post-step value.
-            if (config.save_every_steps > 0
-                    and global_step % config.save_every_steps == 0
-                    and accelerator.is_main_process):
+            saved_now = config.save_every_steps > 0 and global_step % config.save_every_steps == 0
+            if saved_now and accelerator.is_main_process:
                 _save_checkpoint(
                     accelerator, ema, out_dir,
                     f"checkpoint_step_{global_step:08d}",
                     epoch, global_step,
                 )
+            if _stop_requested(stop_signal, accelerator):
+                if accelerator.is_main_process and not saved_now:
+                    _save_checkpoint(accelerator, ema, out_dir, f"checkpoint_step_{global_step:08d}",
+                                     epoch, global_step)
+                accelerator.wait_for_everyone()
+                if accelerator.is_main_process:
+                    print(f"[train] stop signal: saved step {global_step}; exiting for a resume", flush=True)
+                raise SystemExit(STOP_EXIT_CODE)
             # Optional intra-epoch validation. Full val sweep — _evaluate
             # handles eval/train mode toggling and EMA swap. All ranks call it
             # (it does collective gather() internally). Logged to history with
@@ -815,6 +833,19 @@ def _write_profile_result(config, accelerator, window_sec: float, timed_steps: i
           f"| CPU dispatch {cpu_dispatch_ms:.0f} ms ({frac:.0f}% of wall) over "
           f"{kernel_launches_per_step:,.0f} launches | dataload "
           f"{result['dataload_ms_per_step']:.0f} ms → {out}")
+
+
+STOP_EXIT_CODE = 75   # EX_TEMPFAIL: stopped on request after saving, not finished
+
+
+def _stop_requested(stop_signal: dict, accelerator) -> bool:
+    """Whether any rank got the stop signal (all ranks must stop at the same step)."""
+    hit = stop_signal["hit"]
+    if accelerator.num_processes > 1:
+        flag = torch.tensor([1.0 if hit else 0.0], device=accelerator.device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        hit = bool(flag.item() > 0)
+    return hit
 
 
 def _save_checkpoint(
