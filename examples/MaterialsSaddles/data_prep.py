@@ -51,6 +51,14 @@ EXPECTED_TRIPLETS = {
     "mp20bat": {"train": 18_305,     "val": 863,       "test": 849},
 }
 EXPECTED_FILES = {("oc22", "train"): 3}
+
+# Other branches of the release, with their own counts. A data root downloaded from one of them holds a REVISION
+# file naming it, so a job that knows only MATERIALSSADDLES_ROOT checks (and downloads) the right branch.
+BRANCH_TRIPLETS = {"reconverged_tighter": {"mp20bat": {"train": 24_454, "val": 1_167, "test": 1_199}}}
+_root_revision = Path(os.environ.get("MATERIALSSADDLES_ROOT", "/nonexistent")) / "REVISION"
+if "MATERIALSSADDLES_REVISION" not in os.environ and _root_revision.is_file():
+    REVISION = _root_revision.read_text().strip()
+EXPECTED_TRIPLETS.update(BRANCH_TRIPLETS.get(REVISION, {}))
 ALL_SUBSETS: tuple[str, ...] = tuple(EXPECTED_TRIPLETS.keys())
 
 

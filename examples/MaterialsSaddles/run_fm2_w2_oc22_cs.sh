@@ -15,12 +15,12 @@
 #     compare   compare_connected.py over the three models
 #
 # Where everything goes:
-#     /bigtemp/gqs7zr/saddleflow/ckpts/fm2_oc22_plain/release      the fine-tuned models
-#     /bigtemp/gqs7zr/saddleflow/ckpts/fm2_oc22_w2/release
-#     /bigtemp/gqs7zr/saddleflow/results/fm2_w2_oc22/<model>/mirror/report.txt
-#     /bigtemp/gqs7zr/saddleflow/results/fm2_w2_oc22/<model>/connected/report.txt, results.csv, results.json
-#     /bigtemp/gqs7zr/saddleflow/results/fm2_w2_oc22/compare.txt   the final comparison
-#     /bigtemp/gqs7zr/saddleflow/results/fm2_w2_oc22/logs/         every job's .out and .err
+#     /bigtemp2/gqs7zr/saddleflow/ckpts/fm2_oc22_plain/release      the fine-tuned models
+#     /bigtemp2/gqs7zr/saddleflow/ckpts/fm2_oc22_w2/release
+#     /bigtemp2/gqs7zr/saddleflow/results/fm2_w2_oc22/<model>/mirror/report.txt
+#     /bigtemp2/gqs7zr/saddleflow/results/fm2_w2_oc22/<model>/connected/report.txt, results.csv, results.json
+#     /bigtemp2/gqs7zr/saddleflow/results/fm2_w2_oc22/compare.txt   the final comparison
+#     /bigtemp2/gqs7zr/saddleflow/results/fm2_w2_oc22/logs/         every job's .out and .err
 #
 # Run it once, from anywhere; it submits every job, each waiting for what it needs:
 #     bash examples/MaterialsSaddles/run_fm2_w2_oc22_cs.sh
@@ -41,8 +41,8 @@ SELLA_ETA=5e-3          # Sella's finite-difference step (A)
 REPO=/u/gqs7zr/SaddleFlow
 PYTHON=/u/gqs7zr/.conda/envs/saddleflow/bin/python
 SCRIPT=$REPO/examples/MaterialsSaddles/run_fm2_w2_oc22_cs.sh
-DATA=/bigtemp/gqs7zr/saddleflow
-CACHE=/bigtemp/gqs7zr/cache
+DATA=/bigtemp2/gqs7zr/saddleflow
+CACHE=/bigtemp2/gqs7zr/cache
 
 OC22_TEST=$DATA/MaterialsSaddles/oc22/test
 FM2_WEIGHTS=$CACHE/huggingface/hub/models--SciLM--SaddleFlow/snapshots/1d364ab8fc4de2d1d302ca892297df6567d3d90e

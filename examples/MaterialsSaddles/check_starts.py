@@ -55,7 +55,7 @@ def parse_args():
     p.add_argument("--arms", nargs="+", default=["w2_routed:32", "symmetrised:32", "symmetrised:48", "symmetrised:128"],
                    metavar="START:CP")
     p.add_argument("--al-traj", default=str(REPO / "examples/Al_adatom/al_triplets.traj"))
-    p.add_argument("--other-glob", default="/bigtemp/gqs7zr/saddleflow/MaterialsSaddles/mp20bat/test/*.aselmdb")
+    p.add_argument("--other-glob", default="/bigtemp2/gqs7zr/saddleflow/MaterialsSaddles/mp20bat/test/*.aselmdb")
     p.add_argument("--n-al", type=int, default=10)
     p.add_argument("--n-other", type=int, default=10)
     p.add_argument("--t", type=float, default=0.3, help="flow time of the comparison")

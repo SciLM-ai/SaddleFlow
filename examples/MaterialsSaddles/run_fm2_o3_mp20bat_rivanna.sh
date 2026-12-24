@@ -31,8 +31,8 @@
 #              resuming where the last stopped; the piece that finishes cancels the rest
 #     compare  compare_connected.py over every model (the first arm is the baseline), then each model's mirror report
 #
-# Data: the cleaned mp20bat of the release's main branch (18,305 / 863 / 849 triplets; data_prep.py checks the
-# counts), in $DATA/MaterialsSaddles_v4. submit downloads it there if it is missing.
+# Data: mp20bat of the release's reconverged_tighter branch (24,454 / 1,167 / 1,199 triplets; data_prep.py checks the
+# counts), in $DATA/MaterialsSaddles_reconverged_tighter. submit downloads it there if it is missing.
 #
 # Where everything goes:
 #     /scratch/gqs7zr/saddleflow/ckpts/<START>_mp20bat_<arm>/release            the trained models
@@ -64,12 +64,12 @@ set -euo pipefail
 START=${START:-fm2}
 case "$START" in
     fm2) ARMS=${ARMS:-"plain cls o3"}
-         STEPS=10000            # 320,000 records, 8.7 epochs of the 36,610 records
+         STEPS=10000            # 320,000 records, 6.5 epochs of the 48,908 records
          LEARNING_RATE=5e-4     # head and backbone
          PIECES=12              # 3 h jobs; 15-24 GPU-hours expected, the rest are cancelled when it finishes
          SAVE_EVERY=500 ;;      # often enough that every 3 h piece saves several times
     uma) ARMS=${ARMS:-"plain o3"}
-         STEPS=30000            # 960,000 records, 26 epochs
+         STEPS=30000            # 960,000 records, 19.6 epochs
          LEARNING_RATE=1e-3     # head and backbone
          PIECES=32              # 3 h jobs; ~2 days expected
          SAVE_EVERY=500 ;;
@@ -111,14 +111,14 @@ RESULTS=$DATA/results/${START}_o3_mp20bat$TAG
 INIT=()
 [ "$START" = fm2 ] && INIT=(--init-weights "$FM2_WEIGHTS")
 
-export MATERIALSSADDLES_ROOT=$DATA/MaterialsSaddles_v4
+export MATERIALSSADDLES_ROOT=$DATA/MaterialsSaddles_reconverged_tighter MATERIALSSADDLES_REVISION=reconverged_tighter   # mp20bat only
 MP20BAT_TEST=$MATERIALSSADDLES_ROOT/mp20bat/test
 export PYTHONPATH=$REPO PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4 TMPDIR=/tmp
 export HF_HOME=$CACHE/huggingface HF_HUB_OFFLINE=1 HF_TOKEN_PATH=$HOME/.cache/huggingface/token
 # One compile cache per job: jobs started together raced on a shared Triton cache (a half-written kernel's .json).
 export TRITON_CACHE_DIR=$CACHE/triton/${SLURM_JOB_ID:-local} TORCHINDUCTOR_CACHE_DIR=$CACHE/inductor/${SLURM_JOB_ID:-local}
 export XDG_CACHE_HOME=$CACHE/xdg FAIRCHEM_CACHE_DIR=$HOME/.cache/fairchem     # UMA's checkpoints are cached there
-SOFT_MODES=${SOFT_MODES:-/scratch/gqs7zr/saddleflow/soft_modes/mp20bat_v4/modes}   # examples/MaterialsSaddles/soft_modes.py
+SOFT_MODES=${SOFT_MODES:-$DATA/soft_modes/mp20bat_reconverged_tighter/modes}   # examples/MaterialsSaddles/soft_modes.py
 
 O3=(--pseudo-channels 32 --pseudo-hidden-channels 128 --pseudo-gate parity --pseudo-scalar-act pair --pseudo-norm pair
     --pseudo-film-l0 none --head-pseudo)

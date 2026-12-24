@@ -27,7 +27,7 @@ from ase import Atoms
 from ase.geometry import find_mic
 from ase.io import Trajectory
 
-DATA = os.environ.get("SADDLEFLOW_DATA", "/scratch/gqs7zr/saddleflow")   # data root; the CS cluster sets /bigtemp/gqs7zr/saddleflow
+DATA = os.environ.get("SADDLEFLOW_DATA", "/scratch/gqs7zr/saddleflow")   # data root; the CS cluster sets /bigtemp2/gqs7zr/saddleflow
 DEFAULT_DATA = f"{DATA}/MaterialsSaddles/mp20bat/test/mp20bat_test_0000.aselmdb"
 
 

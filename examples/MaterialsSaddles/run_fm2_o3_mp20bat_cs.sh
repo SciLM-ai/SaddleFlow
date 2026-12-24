@@ -28,11 +28,11 @@
 # counts), in $DATA/MaterialsSaddles_v4. submit downloads it there if it is missing.
 #
 # Where everything goes:
-#     /bigtemp/gqs7zr/saddleflow/ckpts/<START>_mp20bat_<arm>/release            the trained models
-#     /bigtemp/gqs7zr/saddleflow/results/<START>_o3_mp20bat/<model>/mirror/      report.txt
-#     /bigtemp/gqs7zr/saddleflow/results/<START>_o3_mp20bat/<model>/connected/   report.txt, results.csv, results.json
-#     /bigtemp/gqs7zr/saddleflow/results/<START>_o3_mp20bat/compare.txt          the final comparison
-#     /bigtemp/gqs7zr/saddleflow/results/<START>_o3_mp20bat/logs/                every job's .out and .err
+#     /bigtemp2/gqs7zr/saddleflow/ckpts/<START>_mp20bat_<arm>/release            the trained models
+#     /bigtemp2/gqs7zr/saddleflow/results/<START>_o3_mp20bat/<model>/mirror/      report.txt
+#     /bigtemp2/gqs7zr/saddleflow/results/<START>_o3_mp20bat/<model>/connected/   report.txt, results.csv, results.json
+#     /bigtemp2/gqs7zr/saddleflow/results/<START>_o3_mp20bat/compare.txt          the final comparison
+#     /bigtemp2/gqs7zr/saddleflow/results/<START>_o3_mp20bat/logs/                every job's .out and .err
 #
 # Run it once, from anywhere; it submits every job, each waiting for what it needs. Jobs run the code in REPO, so
 # point REPO at a worktree that nothing else checks out while the jobs wait:
@@ -81,8 +81,8 @@ WORKERS=4               # Sella processes per test job (4 fit a 20 GB GPU next t
 REPO=${REPO:-/u/gqs7zr/SaddleFlow}
 PYTHON=/u/gqs7zr/.conda/envs/saddleflow/bin/python
 SCRIPT=$REPO/examples/MaterialsSaddles/run_fm2_o3_mp20bat_cs.sh
-DATA=/bigtemp/gqs7zr/saddleflow
-CACHE=/bigtemp/gqs7zr/cache
+DATA=/bigtemp2/gqs7zr/saddleflow
+CACHE=/bigtemp2/gqs7zr/cache
 
 FM2_WEIGHTS=$CACHE/huggingface/hub/models--SciLM--SaddleFlow/snapshots/1d364ab8fc4de2d1d302ca892297df6567d3d90e
 CKPTS=$DATA/ckpts$TAG
@@ -96,7 +96,7 @@ export PYTHONPATH=$REPO PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
 export HF_HOME=$CACHE/huggingface HF_HUB_OFFLINE=1
 export TRITON_CACHE_DIR=$CACHE/triton TORCHINDUCTOR_CACHE_DIR=$CACHE/inductor
 export XDG_CACHE_HOME=$CACHE/xdg FAIRCHEM_CACHE_DIR=$CACHE/fairchem
-SOFT_MODES=${SOFT_MODES:-/bigtemp/gqs7zr/saddleflow/soft_modes/mp20bat_v4/modes}   # examples/MaterialsSaddles/soft_modes.py
+SOFT_MODES=${SOFT_MODES:-/bigtemp2/gqs7zr/saddleflow/soft_modes/mp20bat_v4/modes}   # examples/MaterialsSaddles/soft_modes.py
 
 O3=(--pseudo-channels 32 --pseudo-hidden-channels 128 --pseudo-gate parity --pseudo-scalar-act pair --pseudo-norm pair
     --pseudo-film-l0 none --head-pseudo)

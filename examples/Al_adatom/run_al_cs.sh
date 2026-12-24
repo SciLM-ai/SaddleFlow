@@ -29,7 +29,7 @@
 #     REPO=/u/gqs7zr/SaddleFlow-<commit> bash examples/Al_adatom/run_al_cs.sh submit        # ARMS x SEEDS chains
 #     REPO=... ARMS="pseudo32_symmetrised" SEEDS="43" bash examples/Al_adatom/run_al_cs.sh submit
 #
-# Where everything goes (DATA=/bigtemp/gqs7zr/saddleflow):
+# Where everything goes (DATA=/bigtemp2/gqs7zr/saddleflow):
 #     $DATA/experiments/al_<arm>[_seed<N>]/ckpt/release          the fine-tune (checkpoint_final: ~30 GB for pseudo32)
 #     $DATA/experiments/al_<arm>[_seed<N>]/samples/{movers,ball}/endpoints.traj
 #     $DATA/experiments/al_<arm>[_seed<N>]/logs/
@@ -56,8 +56,8 @@ SAMPLE_TIME=${SAMPLE_TIME:-12:00:00}             # pseudo16 on A100-80GB: 5 h 25
 # ---------------------------------------------------------------- where things are
 REPO=${REPO:-}
 PYTHON=/u/gqs7zr/.conda/envs/saddleflow/bin/python
-DATA=/bigtemp/gqs7zr/saddleflow
-CACHE=/bigtemp/gqs7zr/cache
+DATA=/bigtemp2/gqs7zr/saddleflow
+CACHE=/bigtemp2/gqs7zr/cache
 FM2=$CACHE/huggingface/hub/models--SciLM--SaddleFlow/snapshots/1d364ab8fc4de2d1d302ca892297df6567d3d90e
 RIVANNA=$DATA/results/al_conv_layer_separation   # fm2, plain, conv_layer_separation (+ _seed43), pseudo64 (64/64, no switches): Rivanna
 RESULTS=$DATA/results/al_cs

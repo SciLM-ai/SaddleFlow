@@ -8,8 +8,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00
-#SBATCH --output=/bigtemp/gqs7zr/saddleflow/mirror_test_%x_%j.out
-#SBATCH --error=/bigtemp/gqs7zr/saddleflow/mirror_test_%x_%j.err
+#SBATCH --output=/bigtemp2/gqs7zr/saddleflow/mirror_test_%x_%j.out
+#SBATCH --error=/bigtemp2/gqs7zr/saddleflow/mirror_test_%x_%j.err
 #SBATCH --no-requeue
 
 # mirror_test.py on the CS cluster, one GPU (data and caches under /bigtemp, weights offline, as run_eval_cs.sh).
@@ -21,7 +21,7 @@
 set -euo pipefail
 REPO="${SADDLEFLOW_REPO:-/u/gqs7zr/SaddleFlow}"
 PYTHON="${SADDLEFLOW_PYTHON:-/u/gqs7zr/.conda/envs/saddleflow/bin/python}"
-export SADDLEFLOW_DATA="${SADDLEFLOW_DATA:-/bigtemp/gqs7zr/saddleflow}"
+export SADDLEFLOW_DATA="${SADDLEFLOW_DATA:-/bigtemp2/gqs7zr/saddleflow}"
 MODEL="${MODEL:?Pass MODEL=fm1, fm2 or a release directory}"
 DATASET="${DATASET:-$SADDLEFLOW_DATA/MaterialsSaddles/mp20bat/test}"
 NAME=$(basename "$MODEL")
@@ -29,7 +29,7 @@ OUT="${OUT:-$SADDLEFLOW_DATA/mirror_test/$NAME}"
 cd "$REPO"
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
-CACHE=/bigtemp/gqs7zr/cache
+CACHE=/bigtemp2/gqs7zr/cache
 export HF_HOME="${HF_HOME:-$CACHE/huggingface}" HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export HF_TOKEN_PATH="${HF_TOKEN_PATH:-$HOME/.cache/huggingface/token}"
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE/triton}" TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$CACHE/inductor}"
